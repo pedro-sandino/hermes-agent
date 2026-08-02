@@ -57,4 +57,37 @@ describe('JsonRpcGatewayClient.connect', () => {
     await Promise.all([first, second])
     expect(client.connectionState).toBe('open')
   })
+
+  it('starts a fresh handshake immediately after close interrupts a connect', async () => {
+    const sockets: FakeSocket[] = []
+
+    const client = new JsonRpcGatewayClient({
+      connectTimeoutMs: 5_000,
+      socketFactory: () => {
+        const socket = new FakeSocket()
+        sockets.push(socket)
+
+        return socket as unknown as WebSocket
+      }
+    })
+
+    const interrupted = client.connect('ws://127.0.0.1:9/api/ws')
+    const interruptedRejection = expect(interrupted).rejects.toThrow('WebSocket closed')
+
+    client.close()
+
+    const replacement = client.connect('ws://127.0.0.1:10/api/ws')
+
+    expect(sockets).toHaveLength(2)
+    expect(client.connectionState).toBe('connecting')
+
+    sockets[0].openNow()
+    expect(client.connectionState).toBe('connecting')
+
+    sockets[1].openNow()
+
+    await interruptedRejection
+    await replacement
+    expect(client.connectionState).toBe('open')
+  })
 })
