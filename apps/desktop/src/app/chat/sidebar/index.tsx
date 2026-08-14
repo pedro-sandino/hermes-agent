@@ -126,7 +126,7 @@ import {
   setCurrentCwd
 } from '@/store/session'
 import { $sessionDotStateById, sessionStatusBucket } from '@/store/session-dot-state'
-import { $focusedStoredSessionId, $workingSessionIds, type SplitDir, type TileDock } from '@/store/session-states'
+import { $focusedStoredSessionId, $workingSessionIds, type TileDock } from '@/store/session-states'
 import { ackAllSessionsRead } from '@/store/session-unread'
 import { markSessionUnread } from '@/store/session-unread-remote'
 import { $archivedSessions, loadArchivedSessions } from '@/store/sidebar-archive'
