@@ -2959,7 +2959,7 @@ class RelayAdapter(BasePlatformAdapter):
                     except ValueError:
                         idx = -1
                     if 0 <= idx < len(choices):
-                        resolve_gateway_clarify(clarify_id, str(choices[idx]))
+                        resolve_gateway_clarify(clarify_id, str(choices[idx]), session_key=session_key)
                         await self.send(
                             chat_id,
                             f"✅ {choices[idx]}",
