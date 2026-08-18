@@ -6481,6 +6481,31 @@ async def update_memory_provider_config(
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
+def _compute_config_revision(raw_config: dict) -> str:
+    """Compute a deterministic revision token for raw config."""
+    try:
+        content = json.dumps(raw_config, sort_keys=True, default=str).encode("utf-8")
+        return hashlib.sha256(content).hexdigest()[:16]
+    except Exception:
+        return "0000000000000000"
+
+
+def _protect_sensitive_config_fields(existing: dict, incoming: dict) -> None:
+    """Protect security-sensitive auth credentials from empty-string overwrites."""
+    if not isinstance(existing, dict) or not isinstance(incoming, dict):
+        return
+
+    existing_dashboard = existing.get("dashboard")
+    incoming_dashboard = incoming.get("dashboard")
+    if isinstance(existing_dashboard, dict) and isinstance(incoming_dashboard, dict):
+        existing_auth = existing_dashboard.get("basic_auth")
+        incoming_auth = incoming_dashboard.get("basic_auth")
+        if isinstance(existing_auth, dict) and isinstance(incoming_auth, dict):
+            for k, v in existing_auth.items():
+                if v and (not incoming_auth.get(k) or incoming_auth.get(k) == ""):
+                    incoming_auth[k] = v
+
+
 @app.get("/api/config")
 async def get_config(profile: Optional[str] = None):
     # _profile_scope blocks on the process-wide _SKILLS_PROFILE_LOCK and
@@ -6490,11 +6515,15 @@ async def get_config(profile: Optional[str] = None):
     # override stays scoped to the worker thread.
     def _run():
         with _profile_scope(profile):
-            return _normalize_config_for_web(load_config())
+            raw = read_raw_config()
+            rev = _compute_config_revision(raw)
+            norm = _normalize_config_for_web(load_config())
+            res = {k: v for k, v in norm.items() if not k.startswith("_")}
+            res["_revision"] = rev
+            return res
 
     config = await asyncio.to_thread(_run)
-    # Strip internal keys that the frontend shouldn't see or send back
-    return {k: v for k, v in config.items() if not k.startswith("_")}
+    return config
 
 
 @app.get("/api/config/defaults")
@@ -7294,9 +7323,27 @@ async def update_config(body: ConfigUpdate, profile: Optional[str] = None):
             # frontend can only overwrite what it explicitly sends.
             with _CONFIG_MUTATION_LOCK:
                 existing = read_raw_config()
-                incoming = _denormalize_config_from_web(body.config)
-                save_config(_deep_merge(existing, incoming))
-        return {"ok": True}
+                current_rev = _compute_config_revision(existing)
+
+                if body.expected_revision and body.expected_revision != current_rev:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Config has been modified on remote backend; please refetch before saving.",
+                    )
+
+                if body.patch is not None:
+                    incoming = _denormalize_config_from_web(body.patch)
+                elif body.config is not None:
+                    incoming = _denormalize_config_from_web(body.config)
+                else:
+                    raise HTTPException(status_code=400, detail="Either 'config' or 'patch' must be provided")
+
+                _protect_sensitive_config_fields(existing, incoming)
+
+                merged_config = _deep_merge(existing, incoming)
+                save_config(merged_config)
+                new_rev = _compute_config_revision(merged_config)
+        return {"ok": True, "_revision": new_rev}
 
     try:
         return await asyncio.to_thread(_run)

@@ -44,3 +44,6 @@ export const hermesConfigCacheWriter = (profile?: null | string) =>
 
 export const invalidateHermesConfig = (profile?: null | string) =>
   queryClient.invalidateQueries({ queryKey: hermesConfigKey(profile) })
+
+export const resetHermesConfigCache = () =>
+  queryClient.removeQueries({ queryKey: HERMES_CONFIG_KEY })

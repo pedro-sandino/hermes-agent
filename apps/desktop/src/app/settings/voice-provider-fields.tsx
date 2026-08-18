@@ -46,17 +46,21 @@ export function VoiceProviderFields({ section, providerKey }: { section: 'tts' |
   // config-settings.tsx's autosave loop.
   const [config, setConfig] = useState<HermesConfigRecord | null>(null)
   const seeded = useRef(false)
+  const lastRev = useRef<string | undefined>(undefined)
+  const saveVersionRef = useRef(0)
+  const [saveVersion, setSaveVersion] = useState(0)
 
   // eslint-disable-next-line no-restricted-syntax -- one-shot config seed flag, not an atom mirror
   useEffect(() => {
-    if (loadedConfig && !seeded.current) {
-      seeded.current = true
-      setConfig(loadedConfig)
+    if (loadedConfig) {
+      const rev = (loadedConfig as Record<string, unknown>)._revision as string | undefined
+      if (!seeded.current || (saveVersionRef.current === 0 && rev && rev !== lastRev.current)) {
+        seeded.current = true
+        lastRev.current = rev
+        setConfig(loadedConfig)
+      }
     }
   }, [loadedConfig])
-
-  const saveVersionRef = useRef(0)
-  const [saveVersion, setSaveVersion] = useState(0)
 
   useEffect(() => {
     if (!config || saveVersion === 0) {

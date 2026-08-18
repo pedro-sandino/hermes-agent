@@ -101,16 +101,24 @@ export function ConfigSettings({
   const savedDiscoverySignatureRef = useRef<string | undefined>(undefined)
   const [saveVersion, setSaveVersion] = useState(0)
 
-  // Seed the local draft once, the first time the shared record lands.
-  // Background refetches thereafter must not clobber in-progress edits.
+  // Seed the local draft, and re-sync if a fresh revision lands while no
+  // uncommitted edits are in progress (e.g. background refetch after remote gateway connection).
   const configSeeded = useRef(false)
+  const lastLoadedRevision = useRef<string | undefined>(undefined)
 
   // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
-    if (loadedConfig && !configSeeded.current) {
-      configSeeded.current = true
-      savedDiscoverySignatureRef.current = repoDiscoveryPolicySignature(repoDiscoveryPolicyFromConfig(loadedConfig))
-      setConfig(loadedConfig)
+    if (loadedConfig) {
+      const rev = (loadedConfig as Record<string, unknown>)._revision as string | undefined
+      if (
+        !configSeeded.current ||
+        (saveVersionRef.current === 0 && rev && rev !== lastLoadedRevision.current)
+      ) {
+        configSeeded.current = true
+        lastLoadedRevision.current = rev
+        savedDiscoverySignatureRef.current = repoDiscoveryPolicySignature(repoDiscoveryPolicyFromConfig(loadedConfig))
+        setConfig(loadedConfig)
+      }
     }
   }, [loadedConfig])
 
@@ -120,6 +128,7 @@ export function ConfigSettings({
   // the pending debounced autosave is cancelled by its effect cleanup.
   useOnProfileSwitch(() => {
     configSeeded.current = false
+    lastLoadedRevision.current = undefined
     savedDiscoverySignatureRef.current = undefined
     setConfig(null)
     saveVersionRef.current = 0

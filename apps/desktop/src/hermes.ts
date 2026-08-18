@@ -965,12 +965,16 @@ export function getHermesConfigSchema(): Promise<ConfigSchemaResponse> {
   })
 }
 
-export function saveHermesConfig(config: HermesConfigRecord): Promise<{ ok: boolean }> {
-  return window.hermesDesktop.api<{ ok: boolean }>({
+export function saveHermesConfig(
+  config: HermesConfigRecord,
+  options?: { expectedRevision?: string }
+): Promise<{ ok: boolean; _revision?: string }> {
+  const expected_revision = options?.expectedRevision ?? (config as Record<string, unknown>)._revision
+  return window.hermesDesktop.api<{ ok: boolean; _revision?: string }>({
     ...profileScoped(),
     path: '/api/config',
     method: 'PUT',
-    body: { config }
+    body: { config, ...(expected_revision ? { expected_revision: String(expected_revision) } : {}) }
   })
 }
 
