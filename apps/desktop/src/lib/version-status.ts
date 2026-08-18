@@ -10,6 +10,11 @@
 
 import type { UpdateTarget } from '@/lib/update-copy'
 
+/** Diverged sentinel from the backend (#68484): HEAD and origin/main forked,
+ *  so the branch is stale but ahead-counts don't apply — do not render it as a
+ *  tip count. Consumers import this instead of re-hardcoding -2. */
+export const UPDATE_DIVERGED = -2
+
 export interface VersionStatusCopy {
   backendLabel: (version: string) => string
   backendVersion: (version: string) => string
@@ -75,9 +80,9 @@ export function resolveVersionStatus({
   // SSH-official presence-only checks, and pip installs. It applies to BOTH
   // targets — the client statusbar item is how a shallow desktop install
   // learns it's stale at all.
-  // behind === -2 is UPDATE_DIVERGED (#68484): histories forked, not a
+  // behind === UPDATE_DIVERGED is #68484: histories forked, not a
   // fast-forward count. Do not render it as (+-2).
-  const diverged = behind === -2
+  const diverged = behind === UPDATE_DIVERGED
   const available = behind > 0 || diverged || !!updateAvailable
 
   // A client with no version still identifies itself by sha; a backend can't.
