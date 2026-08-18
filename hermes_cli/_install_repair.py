@@ -163,14 +163,42 @@ def _quarantine_running_hermes_exe(scripts_dir: Path) -> list[tuple[Path, Path]]
 
 
 def _restore_quarantined_exes(moved: list[tuple[Path, Path]]) -> None:
-    """Put quarantined shims back when the installer did not replace them."""
+    """Put quarantined shims back when the installer did not replace them.
+
+    Mirrors ``main._restore_quarantined_exes``: retry rather than give up on
+    the first ``OSError``, and never fail silently -- losing this rename means
+    ``hermes`` is gone from PATH with no way to run the updater that repairs
+    it (#75584).
+
+    Warnings go to stderr, not stdout: this module runs in the early-recovery
+    path and ``hermes acp`` speaks JSON-RPC on stdout.
+    """
+    backoff_ms = [0, 100, 250, 500, 1000]
+
     for original, quarantined in moved:
-        if original.exists():
-            continue  # installer wrote a fresh shim — the .old one is garbage
-        try:
-            os.rename(quarantined, original)
-        except OSError:
-            pass
+        last_exc: OSError | None = None
+        for delay_ms in backoff_ms:
+            try:
+                if original.exists() or not os.path.exists(quarantined):
+                    last_exc = None
+                    break  # installer wrote a fresh shim, or nothing to put back
+                if delay_ms:
+                    time.sleep(delay_ms / 1000.0)
+                os.rename(quarantined, original)
+                last_exc = None
+                break
+            except OSError as e:
+                last_exc = e
+                continue
+
+        if last_exc is not None:
+            print(
+                f"  ✖ FAILED to restore {original.name} "
+                f"({last_exc.__class__.__name__}); it is still quarantined as "
+                f"{Path(quarantined).name}. `{original.stem}` will NOT be on "
+                f"PATH until you run:  move \"{quarantined}\" \"{original}\"",
+                file=sys.stderr,
+            )
 
 
 def _run_install_cmd(cmd: list[str], *, env: dict | None, root: Path) -> None:
