@@ -252,7 +252,11 @@ def _fetch_with_timeout(
     return result
 
 
-def _ordered_enabled_sources(secrets_cfg: dict) -> List[SecretSource]:
+def _ordered_enabled_sources(
+    secrets_cfg: dict,
+    *,
+    warn_unknown: bool = True,
+) -> List[SecretSource]:
     """Resolve which sources run, in which order.
 
     Order: the optional ``secrets.sources`` list wins; sources not named
@@ -268,13 +272,14 @@ def _ordered_enabled_sources(secrets_cfg: dict) -> List[SecretSource]:
         for entry in explicit:
             if isinstance(entry, str) and entry in _SOURCES and entry not in order:
                 order.append(entry)
-        unknown = [e for e in explicit
-                   if isinstance(e, str) and e not in _SOURCES]
-        if unknown:
-            logger.warning(
-                "secrets.sources names unknown source(s): %s (known: %s)",
-                ", ".join(unknown), ", ".join(_SOURCES) or "none",
-            )
+        if warn_unknown:
+            unknown = [e for e in explicit
+                       if isinstance(e, str) and e not in _SOURCES]
+            if unknown:
+                logger.warning(
+                    "secrets.sources names unknown source(s): %s (known: %s)",
+                    ", ".join(unknown), ", ".join(_SOURCES) or "none",
+                )
     for name in _SOURCES:
         if name not in order:
             order.append(name)
@@ -331,7 +336,8 @@ def _profile_alias_target(var: str, profile: str) -> Optional[str]:
 
 
 def apply_all(secrets_cfg: dict, home_path: Path,
-              environ: Optional[MutableMapping[str, str]] = None) -> ApplyReport:
+              environ: Optional[MutableMapping[str, str]] = None,
+              *, warn_unknown: bool = True) -> ApplyReport:
     """Fetch from every enabled source and apply the merged result to env.
 
     ``environ`` defaults to ``os.environ``; injectable for tests.
@@ -363,7 +369,7 @@ def apply_all(secrets_cfg: dict, home_path: Path,
     report = ApplyReport()
 
     secrets_cfg = secrets_cfg if isinstance(secrets_cfg, dict) else {}
-    enabled = _ordered_enabled_sources(secrets_cfg)
+    enabled = _ordered_enabled_sources(secrets_cfg, warn_unknown=warn_unknown)
     if not enabled:
         return report
 
