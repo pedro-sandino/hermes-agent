@@ -6690,6 +6690,21 @@ def _service_restart_sec(
     return total if matched else default
 
 
+def _decode_launchctl_stderr(raw) -> str:
+    """Normalise a CalledProcessError's stderr, which may be bytes or str.
+
+    ``launchd_restart`` raises with a ``str`` stderr in some branches and
+    ``bytes`` in others, and open PRs on that function add more of both. A
+    bare ``.strip()`` on bytes yields a ``b'...'`` repr in the operator's
+    terminal, which is exactly where this message needs to be readable.
+    """
+    if raw is None:
+        return ""
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", errors="replace")
+    return str(raw).strip()
+
+
 def _restart_launchd_gateway_for_update(
     *, verify_timeout: float | None = None
 ) -> tuple[list, list]:
@@ -6746,9 +6761,17 @@ def _restart_launchd_gateway_for_update(
     try:
         launchd_restart()
     except subprocess.CalledProcessError as e:
-        stderr = (getattr(e, "stderr", "") or "").strip()
+        # A raised restart is a failed restart: every path in launchd_restart
+        # that can still leave a working gateway (the detached fallback)
+        # returns rather than raising, so reaching here means neither
+        # kickstart nor bootstrap brought the service back.  Route it into
+        # failed_or_stale_units for the same reason the verification failure
+        # goes there — this used to print a warning and let the update exit 0.
+        stderr = (
+            _decode_launchctl_stderr(getattr(e, "stderr", "")) or "no stderr"
+        )
         print(f"  ⚠ Gateway restart failed: {stderr}")
-        return [], []
+        return [], [label]
 
     if verify_timeout is None:
         verify_timeout = LAUNCHD_SUPERVISION_VERIFY_TIMEOUT

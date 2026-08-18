@@ -241,23 +241,48 @@ class TestRestartLaunchdGatewayForUpdate:
 
         assert calls["timeout"] >= 15.0
 
-    def test_raised_restart_failure_keeps_its_existing_contract(
+    def test_raised_restart_failure_also_fails_the_update(
         self, monkeypatch, capsys
     ):
-        """Unchanged by this fix: a CalledProcessError still only warns.
+        """A raised restart is a failed restart, not just a warning.
 
-        Recorded as a guardrail rather than an endorsement - whether a *raised*
-        restart failure should also fail the update is a separate policy call
-        from the silent path this PR closes.
+        Every path in ``launchd_restart`` that can still leave a working
+        gateway - the detached fallback on an unmanageable domain - returns
+        rather than raising, so reaching the handler means neither kickstart
+        nor bootstrap brought the service back. This used to print a warning
+        and let the update exit 0, which is the same complaint as the silent
+        path: the update reports success over a gateway that is down.
+
+        This matters for composition with the open PRs that add verification
+        *inside* ``launchd_restart`` (#63304, #72752): they convert this exact
+        failure from silent to raised, so a caller that swallows the raise
+        into a warning would undo their fix at the last step.
         """
         exc = subprocess.CalledProcessError(1, ["launchctl"], stderr="boom")
         calls = _patch_launchd_env(monkeypatch, restart=exc)
 
         restarted, unverified = _restart_launchd_gateway_for_update()
 
-        assert (restarted, unverified) == ([], [])
+        assert restarted == []
+        assert unverified == [LABEL]
         assert calls["verify"] == 0
         assert "boom" in capsys.readouterr().out
+
+    def test_bytes_stderr_is_decoded_not_repr_ed(self, monkeypatch, capsys):
+        """`launchd_restart` raises with str in one branch and bytes in another.
+
+        #72752 adds a `stderr=b"..."` raise next to the existing `stderr="..."`
+        ones, so the operator-facing line has to handle both or it prints
+        `b'launchd accepted the restart request...'` in the terminal.
+        """
+        exc = subprocess.CalledProcessError(1, ["launchctl"], stderr=b"boom")
+        _patch_launchd_env(monkeypatch, restart=exc)
+
+        _restart_launchd_gateway_for_update()
+
+        out = capsys.readouterr().out
+        assert "boom" in out
+        assert "b'boom'" not in out
 
     def test_no_plist_means_the_gateway_is_not_launchd_managed(self, monkeypatch):
         calls = _patch_launchd_env(monkeypatch, plist_exists=False)
