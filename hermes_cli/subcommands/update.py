@@ -62,6 +62,17 @@ def build_update_parser(subparsers, *, cmd_update: Callable) -> None:
         ),
     )
     update_parser.add_argument(
+        "--ref",
+        default=None,
+        metavar="TAG_OR_SHA",
+        help=(
+            "Pin this checkout to a git tag or commit (detached HEAD) "
+            "instead of tracking a branch tip. Mutually exclusive with "
+            "--branch. Branch names are not pins; use --branch to follow "
+            "a branch."
+        ),
+    )
+    update_parser.add_argument(
         "--force",
         action="store_true",
         default=False,
