@@ -32,7 +32,7 @@ from gateway.session import SessionEntry, SessionSource, build_session_key
 def _make_source(
     *,
     platform: Platform = Platform.DISCORD,
-    user_id: str = "user1",
+    user_id: str | None = "user1",
     chat_type: str = "dm",
     chat_id: str = "c1",
 ) -> SessionSource:
@@ -47,6 +47,81 @@ def _make_source(
 
 def _make_event(text: str, source: SessionSource) -> MessageEvent:
     return MessageEvent(text=text, source=source, message_id="m1")
+
+
+@pytest.mark.asyncio
+async def test_shared_group_source_authorizes_and_identifies_actual_actor():
+    """A shared routing source must not erase the command sender's identity.
+
+    Telegram observe mode deliberately removes user_id from SessionSource so
+    normal turns and slash commands key to one group transcript. The actor is
+    carried separately on MessageEvent and must still drive the group slash
+    policy and /whoami response.
+    """
+    runner = _make_runner(
+        platform=Platform.TELEGRAM,
+        platform_extra={
+            "group_allow_admin_from": ["111"],
+            "group_user_allowed_commands": [],
+        },
+    )
+    shared_source = _make_source(
+        platform=Platform.TELEGRAM,
+        user_id=None,
+        chat_type="group",
+        chat_id="-100",
+    )
+    event = MessageEvent(
+        text="/whoami",
+        source=shared_source,
+        user_id="111",
+        user_name="Alice Example",
+        message_id="m1",
+    )
+
+    result = await runner._handle_message(event)
+
+    assert result is not None
+    assert "User ID: `111`" in result
+    assert "Tier: **admin**" in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["/reset", "/approvals off", "/topic off", "/model gpt-x"])
+async def test_missing_actor_denies_stateful_commands_when_policy_is_unconfigured(
+    command,
+):
+    runner = _make_runner(platform=Platform.TELEGRAM)
+    source = _make_source(
+        platform=Platform.TELEGRAM,
+        user_id=None,
+        chat_type="group",
+        chat_id="-100",
+    )
+
+    result = await runner._handle_message(_make_event(command, source))
+
+    assert result is not None
+    assert "requires an identifiable user" in result
+
+
+@pytest.mark.asyncio
+async def test_reset_handler_itself_fails_closed_before_hooks_without_actor():
+    from gateway.run import GatewayRunner
+
+    runner = object.__new__(GatewayRunner)
+    runner.hooks = SimpleNamespace(emit=AsyncMock())
+    source = _make_source(
+        platform=Platform.TELEGRAM,
+        user_id=None,
+        chat_type="group",
+        chat_id="-100",
+    )
+
+    result = await runner._handle_reset_command(_make_event("/reset", source))
+
+    assert "requires an identifiable user" in result
+    runner.hooks.emit.assert_not_awaited()
 
 
 def _make_runner(*, platform_extra: dict | None = None,
