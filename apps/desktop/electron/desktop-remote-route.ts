@@ -6,8 +6,8 @@ import {
   profileRemoteOverride,
   profileSshOverride
 } from './connection-config'
-import { matchingConnectionId, type StoredRoute } from './connection-route-identity'
 import type { ConnectionRegistry } from './connection-registry'
+import { matchingConnectionId, type StoredRoute } from './connection-route-identity'
 
 type RouteSource = 'env' | 'profile' | 'settings'
 
