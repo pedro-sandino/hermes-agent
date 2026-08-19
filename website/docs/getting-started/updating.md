@@ -42,6 +42,19 @@ hermes update --check --branch experimental   # preview behindness only
 
 If your local checkout is on a different branch, Hermes auto-stashes any uncommitted work, switches HEAD to the target branch, and then pulls. Branches that don't exist locally are auto-tracked from `origin/<name>` (`git checkout -B <name> origin/<name>`). Branches that don't exist anywhere fail cleanly — your stashed changes are restored before exit so you're never stranded in a weird state. The `main`-only fork-upstream sync logic is automatically skipped on non-`main` branches.
 
+### Pinning to a git tag or commit: `--ref`
+
+`--branch` tracks a branch tip. To pin the install to a specific git tag or commit (detached HEAD), use `--ref`:
+
+```bash
+hermes update --ref v2026.5.16
+hermes update --ref abc1234
+```
+
+`--ref` accepts a git tag or a 7-40 character commit SHA. After one fetch, a name that resolves only as a branch (for example `main`) is rejected; use `--branch` to track a branch. `--ref` and `--branch` cannot be combined. `--check` only compares branch tips and does not accept `--ref`.
+
+If HEAD is already at the pin, the command succeeds as already up to date and still refreshes dependencies, post-install hooks, and running gateways. `hermes update --branch main` later leaves the pin and returns to tracking `main`.
+
 ### Checkout parked on a feature branch
 
 If the source checkout was left sitting on a feature branch (by tooling, a worktree experiment, or a manual checkout), `hermes update` only switches it back to the update target automatically when that is provably safe: the working tree is clean **and** every commit on the parked branch is already contained in `origin/main` (`git cherry` reports nothing unmerged). In that case the update says so — `Checkout was parked on '<branch>' (fully merged) — switched back to main` — and stays on `main` afterwards.
