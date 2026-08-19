@@ -8978,13 +8978,48 @@ def _schedule_replace_on_reboot(shim: Path, quarantine_target: Path) -> bool:
 
 
 def _restore_quarantined_exes(moved: list[tuple[Path, Path]]) -> None:
-    """Roll back ``_quarantine_running_hermes_exe`` if uv didn't write replacements."""
+    """Roll back ``_quarantine_running_hermes_exe`` if uv didn't write replacements.
+
+    This is the safety-critical direction. A failed *quarantine* only aborts an
+    update; a failed *restore* leaves the install with no ``hermes`` on PATH,
+    and therefore no way to run the command that would repair it (#75584). Yet
+    the outbound rename gets four attempts with backoff while this one got a
+    single try whose ``OSError`` was swallowed in silence.
+
+    Retry on the same ladder, and when it still fails, print the literal
+    recovery command instead of vanishing.
+    """
+    import time
+
+    backoff_ms = [0, 100, 250, 500, 1000]
+
     for original, quarantined in moved:
-        try:
-            if not original.exists() and quarantined.exists():
+        last_exc: OSError | None = None
+        for delay_ms in backoff_ms:
+            try:
+                if original.exists() or not quarantined.exists():
+                    last_exc = None
+                    break  # installer wrote a fresh shim, or nothing to put back
+                if delay_ms:
+                    time.sleep(delay_ms / 1000.0)
                 quarantined.rename(original)
-        except OSError:
-            pass
+                last_exc = None
+                break
+            except OSError as e:
+                last_exc = e
+                continue
+
+        if last_exc is not None:
+            print(
+                f"  ✖ FAILED to restore {original.name} "
+                f"({last_exc.__class__.__name__}) — it is still "
+                f"quarantined as {quarantined.name}."
+            )
+            print(
+                f"    `{original.stem}` will NOT be on PATH until it is put "
+                f"back. Run this, then re-run the update:"
+            )
+            print(f'      move "{quarantined}" "{original}"')
 
 
 def _run_quarantined_install(
@@ -9026,12 +9061,43 @@ def _run_quarantined_install(
             _restore_quarantined_exes(moved)
 
 
-def _cleanup_quarantined_exes(scripts_dir: Path | None = None) -> None:
-    """Sweep ``hermes.exe.old.*`` left by prior updates.
+# A quarantine file younger than this may belong to an update running RIGHT
+# NOW in another process, whose restore step still needs it. Deleting one
+# mid-flight destroys the only copy of that shim.
+_QUARANTINE_GRACE_SECONDS = 15 * 60
 
-    Called early on every hermes invocation. The .old files are unlocked once
-    their owning process exited, so deletion succeeds the next run. Silent
-    no-op when nothing's there or on file-locked / permission errors.
+
+def _quarantine_age_seconds(stale: Path, now: float) -> float:
+    """Age of a ``*.exe.old.<unix-ms>`` file, taken from the stamp in its NAME.
+
+    Deliberately not ``st_mtime``: ``rename`` preserves the original shim's
+    mtime, which records when uv wrote the shim (days earlier, in general), not
+    when it was quarantined. Only the filename carries the quarantine time.
+    """
+    try:
+        return now - int(stale.name.rsplit(".old.", 1)[1]) / 1000.0
+    except (IndexError, ValueError):
+        return _QUARANTINE_GRACE_SECONDS + 1.0  # unparseable -> treat as ancient
+
+
+def _cleanup_quarantined_exes(scripts_dir: Path | None = None) -> None:
+    """Sweep -- and where necessary RESCUE -- ``hermes.exe.old.*`` from updates.
+
+    Called early on every hermes invocation. Two cases the old unconditional
+    ``unlink()`` got wrong, both ending with ``hermes`` gone from PATH:
+
+    1. **Orphan rescue.** If ``hermes.exe`` is missing while
+       ``hermes.exe.old.*`` is present, that .old file is the ONLY surviving
+       copy of the shim -- an update died, or its restore failed, between the
+       rename and uv writing a replacement (#75584). Deleting it converts a
+       one-rename recovery into a full reinstall. Put it back instead.
+    2. **Concurrency.** A fresh quarantine file may belong to an update in
+       flight in another process (the desktop update button racing a shell
+       ``hermes update`` does exactly this). Leave anything inside the grace
+       window alone; a later run sweeps it.
+
+    Silent no-op on non-Windows, when there is nothing to do, or on
+    file-locked / permission errors.
     """
     if not _is_windows():
         return
@@ -9039,14 +9105,28 @@ def _cleanup_quarantined_exes(scripts_dir: Path | None = None) -> None:
         scripts_dir = _venv_scripts_dir()
     if scripts_dir is None:
         return
+
+    import time
+
+    now = time.time()
     try:
-        for stale in scripts_dir.glob("*.exe.old.*"):
-            try:
-                stale.unlink()
-            except OSError:
-                pass  # still locked or in use — try again next run
+        # Newest first: when several .old copies exist for one shim, the most
+        # recent is the one worth rescuing.
+        stale_files = sorted(scripts_dir.glob("*.exe.old.*"), reverse=True)
     except OSError:
-        pass
+        return
+
+    for stale in stale_files:
+        try:
+            original = stale.with_name(stale.name.rsplit(".old.", 1)[0])
+            if not original.exists():
+                stale.rename(original)  # orphan rescue -- last copy of the shim
+                continue
+            if _quarantine_age_seconds(stale, now) < _QUARANTINE_GRACE_SECONDS:
+                continue  # may be a live quarantine from a concurrent update
+            stale.unlink()
+        except OSError:
+            pass  # still locked or in use -- try again next run
 
 
 # Import probes for venv corruption after a failed lazy ``uv pip install``.
