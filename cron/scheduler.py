@@ -4166,6 +4166,25 @@ DRIFT_SKIP_SILENT_MARKER = "[drift_skip:silent]"
 
 
 
+
+# Provider pins protect backend service ownership, not the credential
+# transport used to reach that same backend. Collapse only explicitly
+# verified same-service variants; never infer compatibility from suffixes
+# or model names. xAI OAuth and xAI API-key routes share the xAI endpoint
+# and model namespace while differing only in authentication transport.
+_CRON_FALLBACK_PROVIDER_FAMILIES: dict[str, str] = {
+    "xai": "xai",
+    "xai-oauth": "xai",
+}
+
+
+def _cron_fallback_provider_family(provider: str) -> str:
+    from hermes_cli.providers import normalize_provider
+
+    canonical = normalize_provider(provider or "")
+    return _CRON_FALLBACK_PROVIDER_FAMILIES.get(canonical, canonical)
+
+
 def _is_transient_provider_resolve_error(exc: BaseException) -> bool:
     """True when primary provider resolution failed for a transient network reason.
 
@@ -5387,6 +5406,9 @@ def run_job(
             pinned_provider = normalize_provider(
                 str(job.get("provider") or "")
             )
+            pinned_provider_family = _cron_fallback_provider_family(
+                pinned_provider
+            )
             pinned_model = str(job.get("model") or "").strip()
             skipped_incompatible: list[str] = []
             runtime = None
@@ -5400,7 +5422,9 @@ def run_job(
                 fb_provider_canonical = normalize_provider(fb_provider)
                 incompatible = (
                     bool(pinned_provider)
-                    and fb_provider_canonical != pinned_provider
+                    and _cron_fallback_provider_family(
+                        fb_provider_canonical
+                    ) != pinned_provider_family
                 ) or (
                     bool(pinned_model) and fb_model != pinned_model
                 )

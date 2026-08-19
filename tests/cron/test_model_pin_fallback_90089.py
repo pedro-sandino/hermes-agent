@@ -198,6 +198,27 @@ class TestProviderModelFallbackAtomicity:
         assert model_used == "glm-4.5-air"
         assert provider_used == "zai"
 
+    def test_xai_oauth_pin_allows_same_service_api_key_route(
+        self, tmp_path
+    ):
+        from hermes_cli.auth import AuthError
+
+        job = _base_job(model="grok-4.5", provider="xai-oauth")
+        success, _output, error, model_used, provider_used = (
+            _run_with_fallback(
+                job,
+                primary_provider="xai-oauth",
+                primary_raises=AuthError("xai oauth token expired"),
+                fallback_provider="xai",
+                fallback_model="grok-4.5",
+                tmp_path=tmp_path,
+            )
+        )
+
+        assert success is True, error
+        assert model_used == "grok-4.5"
+        assert provider_used == "xai"
+
     def test_incompatible_pinned_pair_fails_closed_on_network_error(
         self, tmp_path
     ):
