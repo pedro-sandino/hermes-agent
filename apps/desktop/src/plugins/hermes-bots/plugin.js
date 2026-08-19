@@ -2719,40 +2719,40 @@ function preferredSessionIds(allMeta) {
   return pins
 }
 
+/** Load the active gateway's rich profiles and merge the registered
+ * connection roster over them. Kept outside the React hook so composer
+ * middleware can resolve a source-qualified @mention even on a cold start,
+ * before the Bots pane has populated React Query's per-connection cache. */
+async function loadMultiSourceRoster(activeConnectionId, params = null) {
+  const requestParams = params || (() => {
+    const pins = preferredSessionIds($botMeta.get())
+    return Object.keys(pins).length ? { preferred_session_ids: pins } : {}
+  })()
+  const local = await host.request('profiles.list', requestParams)
+
+  // Newer backends inject the teammate-messaging protocol into every
+  // session's system prompt (agent.bot_mode_protocol) — SOUL.md must not
+  // carry a second copy. Older gateways lack the flag: keep appending.
+  serverInjectsProtocol = Boolean(local?.bot_mode_protocol)
+
+  if (typeof host.agents === 'function') {
+    try {
+      const union = await host.agents()
+      return mergeMultiSourceRoster(local, union, activeConnectionId, $lastRoster.get())
+    } catch {
+      /* older build or roster failure — single-source list stands */
+    }
+  }
+
+  return local
+}
+
 function useRoster() {
   const activeConnectionId = useValue(host.state.connectionId)
 
   return useQuery({
     queryKey: [...ROSTER_KEY, activeConnectionId],
-    queryFn: async () => {
-      // Rich rows (last_session, ui_meta, has_avatar) come from the ACTIVE
-      // gateway's profiles.list — unchanged single-source behavior.
-      const pins = preferredSessionIds($botMeta.get())
-      const local = await host.request(
-        'profiles.list',
-        Object.keys(pins).length ? { preferred_session_ids: pins } : {}
-      )
-      // Newer backends inject the teammate-messaging protocol into every
-      // session's system prompt (agent.bot_mode_protocol) — SOUL.md must not
-      // carry a second copy. Older gateways lack the flag: keep appending.
-      serverInjectsProtocol = Boolean(local?.bot_mode_protocol)
-
-      // Multi-source desktops (hermes-agent #86875) also expose the union
-      // agent roster across every registered connection. Merge agents from
-      // OTHER sources in as additional rows. Feature-detected + best-effort:
-      // an older Desktop build (no host.agents) or a roster hiccup leaves
-      // the local list exactly as it was.
-      if (typeof host.agents === 'function') {
-        try {
-          const union = await host.agents()
-          return mergeMultiSourceRoster(local, union, activeConnectionId, $lastRoster.get())
-        } catch {
-          /* older build or roster failure — single-source list stands */
-        }
-      }
-
-      return local
-    },
+    queryFn: () => loadMultiSourceRoster(activeConnectionId),
     refetchInterval: 5000,
     staleTime: 5000,
     // Remote (SSH) gateways connect slowly and drop on sleep/wake; keep
@@ -10309,9 +10309,21 @@ export default {
             connectionId: String(host.state.connectionId?.get?.() || host.activeConnectionId?.() || 'local')
           }
           const cached = typeof queryClient !== 'undefined' && queryClient && typeof queryClient.getQueryData === 'function'
-            ? queryClient.getQueryData(ROSTER_KEY)
+            ? queryClient.getQueryData([...ROSTER_KEY, live.connectionId])
             : null
-          const roster = Array.isArray(cached?.profiles) ? cached.profiles : null
+          let roster = Array.isArray(cached?.profiles) ? cached.profiles : null
+
+          // The Bots pane owns the normal five-second query. Sessions mode
+          // can submit a mention before that pane has ever mounted (or just
+          // after a gateway switch), so populate the same union on demand.
+          if (!roster) {
+            try {
+              const loaded = await loadMultiSourceRoster(live.connectionId, { include_sessions: false })
+              roster = Array.isArray(loaded?.profiles) ? loaded.profiles : null
+            } catch {
+              /* active-source fallback below preserves legacy behavior */
+            }
+          }
           let mentionedBots = roster ? resolveRosterMentions(text, roster, live) : []
 
           if (!roster) {

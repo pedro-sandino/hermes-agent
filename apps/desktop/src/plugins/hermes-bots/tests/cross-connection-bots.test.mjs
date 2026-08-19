@@ -51,7 +51,7 @@ function runtime() {
     .replace(/^import .* from 'react\/jsx-runtime'\r?\n/m, '')
     .replace('export default {', 'globalThis.plugin = {')
     .concat(
-      '\nglobalThis.__x = { botConnectionRoute, requestForBot, groupMemberKey, parseGroupChatMentions, resolveGroupResponders, formatGroupChatLine, buildGroupChatTurnPrompt, canCreateGroupChat };\n'
+      '\nglobalThis.__x = { botConnectionRoute, requestForBot, groupMemberKey, parseGroupChatMentions, resolveGroupResponders, formatGroupChatLine, buildGroupChatTurnPrompt, canCreateGroupChat, loadMultiSourceRoster };\n'
     )
   vm.runInNewContext(code, context, { filename: 'plugin.js' })
   return context
@@ -210,6 +210,37 @@ test('source contract: direct mentions use the same route resolver for This devi
 
   assert.match(fn, /const route = botConnectionRoute\(bot\)/)
   assert.doesNotMatch(fn, /connectionId === 'local'/)
+})
+
+test('cold Sessions roster merges This device while a remote gateway is active', async () => {
+  const ctx = runtime()
+  ctx.host.request = async method => {
+    assert.equal(method, 'profiles.list')
+    return { profiles: [{ name: 'default' }] }
+  }
+  ctx.host.agents = async () => ({
+    primaryConnectionId: 'house',
+    agents: [
+      { profile: 'default', connectionId: 'house', connectionKind: 'remote', connectionLabel: 'HouseOfMarvin' },
+      { profile: 'lokay', connectionId: 'local', connectionKind: 'local', connectionLabel: 'This device', handle: 'lokay-this-device' }
+    ]
+  })
+
+  const loaded = await ctx.__x.loadMultiSourceRoster('house', { include_sessions: false })
+  const profiles = JSON.parse(JSON.stringify(loaded.profiles))
+
+  assert.equal(profiles.length, 2)
+  assert.equal(profiles[0].name, 'default')
+  assert.equal(profiles[0].connectionId, 'house')
+  assert.equal(profiles[1].name, 'lokay')
+  assert.equal(profiles[1].connectionId, 'local')
+  assert.equal(profiles[1].remoteSource, true)
+  assert.equal(profiles[1].handle, 'lokay-this-device')
+})
+
+test('source contract: mention middleware reads the per-connection roster and cold-loads the union', () => {
+  assert.match(pluginSource, /getQueryData\(\[\.\.\.ROSTER_KEY, live\.connectionId\]\)/)
+  assert.match(pluginSource, /await loadMultiSourceRoster\(live\.connectionId, \{ include_sessions: false \}\)/)
 })
 
 test('regression: host.connections() result is normalized for BOTH SDK shapes before the picker gate', () => {
