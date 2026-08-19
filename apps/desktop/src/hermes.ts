@@ -17,6 +17,8 @@ import type {
   CronDeliveryTarget,
   CronJob,
   CronJobCreatePayload,
+  CronJobOutput,
+  CronJobOutputDetail,
   CronJobUpdates,
   CuratorStatusResponse,
   CustomEndpointsResponse,
@@ -156,6 +158,8 @@ export type {
   CronDeliveryTarget,
   CronJob,
   CronJobCreatePayload,
+  CronJobOutput,
+  CronJobOutputDetail,
   CronJobSchedule,
   CronJobUpdates,
   CuratorStatusResponse,
@@ -1643,6 +1647,25 @@ export async function getCronJobRuns(jobId: string, limit = 20): Promise<Session
   })
 
   return runs ?? []
+}
+
+export async function getCronJobOutputs(jobId: string, limit = 20, profile?: string): Promise<CronJobOutput[]> {
+  const owner = profile ? `&profile=${encodeURIComponent(profile)}` : ''
+  const { outputs } = await window.hermesDesktop.api<{ outputs: CronJobOutput[] }>({
+    ...profileScoped(),
+    path: `/api/cron/jobs/${encodeURIComponent(jobId)}/outputs?limit=${limit}${owner}`
+  })
+
+  return outputs ?? []
+}
+
+export function getCronJobOutput(jobId: string, outputId: string, profile?: string): Promise<CronJobOutputDetail> {
+  const owner = profile ? `?profile=${encodeURIComponent(profile)}` : ''
+
+  return window.hermesDesktop.api<CronJobOutputDetail>({
+    ...profileScoped(),
+    path: `/api/cron/jobs/${encodeURIComponent(jobId)}/outputs/${encodeURIComponent(outputId)}${owner}`
+  })
 }
 
 // The single source of truth for cron delivery targets (local + configured
