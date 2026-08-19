@@ -67,6 +67,20 @@ def test_emits_for_named_profile_with_own_handle(tmp_path):
     assert "`coder`" not in section.split("Teammates at session start:")[1]
 
 
+def test_default_protocol_uses_custom_bot_mode_handle(tmp_path):
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    _make_bot_profile(home, "researcher", managed=True)
+    (home / "profile.yaml").write_text(
+        "ui_meta:\n  hermes-bots:\n    mentionHandle: maia\n",
+        encoding="utf-8",
+    )
+
+    section = bot_mode_probe.get_bot_mode_protocol_section(home)
+    assert "maia (@maia)" in section
+    assert "(@hermes)" not in section
+
+
 def test_silent_when_soul_already_carries_protocol(tmp_path):
     """Legacy plugin-side append — never double the section."""
     home = tmp_path / ".hermes"
@@ -146,7 +160,40 @@ def test_fingerprint_changes_on_each_capability_axis(tmp_path):
 
     # teammate added to the roster
     _make_bot_profile(home, "coder", managed=True)
-    assert bot_mode_probe.capability_fingerprint(home) != after_soul
+    after_roster = bot_mode_probe.capability_fingerprint(home)
+    assert after_roster != after_soul
+
+    # default Bot Mode mention handle changed
+    (home / "profile.yaml").write_text(
+        "ui_meta:\n  hermes-bots:\n    mentionHandle: maia\n",
+        encoding="utf-8",
+    )
+    assert bot_mode_probe.capability_fingerprint(home) != after_roster
+
+
+def test_default_protocol_refreshes_after_handle_epoch_change(tmp_path):
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    _make_bot_profile(home, "researcher", managed=True)
+    profile = home / "profile.yaml"
+    profile.write_text(
+        "ui_meta:\n  hermes-bots:\n    mentionHandle: maia\n",
+        encoding="utf-8",
+    )
+
+    first = bot_mode_probe.get_bot_mode_protocol_section(home)
+    stamped = first + "\n\n" + bot_mode_probe.epoch_line(home)
+    assert "maia (@maia)" in first
+
+    profile.write_text(
+        "ui_meta:\n  hermes-bots:\n    mentionHandle: luna\n",
+        encoding="utf-8",
+    )
+    assert bot_mode_probe.stored_prompt_capability_stale(stamped, home)
+
+    rebuilt = bot_mode_probe.get_bot_mode_protocol_section(home)
+    assert "luna (@luna)" in rebuilt
+    assert "maia (@maia)" not in rebuilt
 
 
 def test_stored_prompt_staleness(tmp_path):
