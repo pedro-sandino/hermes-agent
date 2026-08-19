@@ -12611,6 +12611,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # secondary profile: authorization and prompt rendering both run
             # before the narrower agent-turn scope is installed.
             adapter.set_message_handler(self._primary_message_handler())
+            _set_slash_access = getattr(adapter, "set_slash_access_check", None)
+            if callable(_set_slash_access):
+                _set_slash_access(self._primary_slash_access_check())
             adapter.set_fatal_error_handler(self._handle_adapter_fatal_error)
             adapter.set_session_store(self.session_store)
             adapter.set_busy_session_handler(self._handle_active_session_busy_message)
@@ -14096,6 +14099,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         continue
 
                     adapter.set_message_handler(self._primary_message_handler())
+                    _set_slash_access = getattr(adapter, "set_slash_access_check", None)
+                    if callable(_set_slash_access):
+                        _set_slash_access(self._primary_slash_access_check())
                     adapter.set_fatal_error_handler(self._handle_adapter_fatal_error)
                     adapter.set_session_store(self.session_store)
                     adapter.set_busy_session_handler(self._handle_active_session_busy_message)
@@ -15144,7 +15150,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     # and owns no resources that should be disconnected.
                     continue
 
-            self._configure_profile_adapter(adapter, profile_name, platform)
+            self._configure_profile_adapter(
+                adapter,
+                profile_name,
+                platform,
+                gateway_config=profile_cfg,
+            )
 
             try:
                 with _profile_runtime_scope(profile_home):
@@ -15172,6 +15183,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         adapter: BasePlatformAdapter,
         profile_name: str,
         platform: Platform,
+        *,
+        gateway_config: Optional[GatewayConfig] = None,
     ) -> None:
         """Install the profile-scoped handlers shared by startup and reconnect."""
         # Runtime status is process-scoped even while message/config work is
@@ -15179,6 +15192,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # and NAS health aggregation can see which secondary profile failed.
         adapter._runtime_status_platform_key = f"{profile_name}:{platform.value}"
         adapter.set_message_handler(self._make_profile_message_handler(profile_name))
+        _set_slash_access = getattr(adapter, "set_slash_access_check", None)
+        if callable(_set_slash_access):
+            _set_slash_access(
+                self._make_profile_slash_access_check(
+                    profile_name,
+                    gateway_config=gateway_config,
+                )
+            )
         adapter.set_fatal_error_handler(
             self._make_profile_fatal_error_handler(profile_name, platform)
         )
@@ -15227,7 +15248,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
                     profile_home = get_profile_dir(profile_name)
                     with _profile_runtime_scope(profile_home):
-                        profile_config = load_gateway_config().platforms.get(platform)
+                        profile_gateway_config = load_gateway_config()
+                        profile_config = profile_gateway_config.platforms.get(platform)
                         if profile_config is None or not profile_config.enabled:
                             return
                         adapter = self._create_adapter(platform, profile_config)
@@ -15239,7 +15261,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                             )
                             return
                         self._configure_profile_adapter(
-                            adapter, profile_name, platform
+                            adapter,
+                            profile_name,
+                            platform,
+                            gateway_config=profile_gateway_config,
                         )
                         success = await self._connect_adapter_with_timeout(
                             adapter, platform, is_reconnect=True
@@ -15437,6 +15462,55 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if getattr(self.config, "multiplex_profiles", False):
             return self._make_default_profile_message_handler()
         return self._handle_message
+
+    def _make_profile_slash_access_check(
+        self,
+        profile_name: str,
+        *,
+        gateway_config: Optional[GatewayConfig] = None,
+    ):
+        """Return a slash checker scoped to one multiplexed profile runtime."""
+        from hermes_cli.profiles import get_profile_dir
+
+        try:
+            profile_home = get_profile_dir(profile_name)
+        except Exception:
+            profile_home = None
+
+        def _check(source: SessionSource, canonical_cmd: str) -> Optional[str]:
+            if profile_home is None or gateway_config is None:
+                return f"⛔ /{canonical_cmd} is unavailable without profile policy context."
+            scoped_source = source
+            if not getattr(source, "profile", None):
+                scoped_source = dataclasses.replace(source, profile=profile_name)
+            with _profile_runtime_scope(profile_home):
+                return self._check_slash_access(
+                    scoped_source,
+                    canonical_cmd,
+                    gateway_config=gateway_config,
+                )
+
+        return _check
+
+    def _make_default_profile_slash_access_check(self):
+        """Scope native primary-adapter callbacks like primary message ingress."""
+        profile_home = Path(get_hermes_home())
+
+        def _check(source: SessionSource, canonical_cmd: str) -> Optional[str]:
+            with _profile_runtime_scope(profile_home):
+                return self._check_slash_access(
+                    source,
+                    canonical_cmd,
+                    gateway_config=self.config,
+                )
+
+        return _check
+
+    def _primary_slash_access_check(self):
+        """Return the slash-policy callback for a primary adapter instance."""
+        if getattr(self.config, "multiplex_profiles", False):
+            return self._make_default_profile_slash_access_check()
+        return self._check_slash_access
 
     async def _handle_gateway_platform_event(self, event: dict, source) -> None:
         """Authorize and publish one normalized adapter event to plugin hooks."""
@@ -16257,6 +16331,23 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         7. Return response
         """
         source = event.source
+        # SessionSource is the routing identity. Some shared group adapters
+        # deliberately remove its participant fields so every member reaches
+        # one transcript. MessageEvent retains the actual inbound actor for
+        # authorization and identity-sensitive commands. Rehydrate a temporary
+        # access-only source without changing the source used for session keys.
+        _actor_user_id = getattr(event, "user_id", None) or getattr(source, "user_id", None)
+        _actor_user_name = getattr(event, "user_name", None) or getattr(source, "user_name", None)
+        _slash_access_source = source
+        if source is not None and (
+            _actor_user_id != getattr(source, "user_id", None)
+            or _actor_user_name != getattr(source, "user_name", None)
+        ):
+            _slash_access_source = dataclasses.replace(
+                source,
+                user_id=_actor_user_id,
+                user_name=_actor_user_name,
+            )
 
         # 🔴 Cross-session leak guard. This handler runs inside a per-message
         # asyncio task created via create_task(), which snapshots the spawning
@@ -16823,7 +16914,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # session state. /help and /whoami fall under the always-allowed
             # floor inside _check_slash_access.
             if _evt_cmd and _cmd_def_inner is not None:
-                _denied = self._check_slash_access(source, _cmd_def_inner.name)
+                _denied = self._check_slash_access(
+                    _slash_access_source, _cmd_def_inner.name
+                )
                 if _denied is not None:
                     return _denied
 
@@ -17048,7 +17141,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # ``user_allowed_commands`` (plus the always-allowed floor: /help,
         # /whoami). Plain chat is unaffected — only slash commands gate.
         if command and canonical and is_gateway_known_command(canonical):
-            _denied = self._check_slash_access(source, canonical)
+            _denied = self._check_slash_access(_slash_access_source, canonical)
             if _denied is not None:
                 return _denied
 
@@ -17505,7 +17598,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 # dispatch sink unchecked. Apply the same admin/user policy to
                 # the raw typed name here so non-admins can't invoke admin-only
                 # quick commands. (#44727)
-                _denied = self._check_slash_access(source, command)
+                _denied = self._check_slash_access(_slash_access_source, command)
                 if _denied is not None:
                     return _denied
                 qcmd = quick_commands[command]
@@ -20765,7 +20858,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
 
     def _check_slash_access(
-        self, source: SessionSource, canonical_cmd: str
+        self,
+        source: SessionSource,
+        canonical_cmd: str,
+        *,
+        gateway_config: Optional[GatewayConfig] = None,
     ) -> Optional[str]:
         """Return a denial message if ``source`` cannot run ``canonical_cmd``,
         else None. Used by both the cold and running-agent dispatch paths
@@ -20781,7 +20878,22 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         if not canonical_cmd:
             return None
-        policy = _policy_for_source(self.config, source)
+        # Shared routing sources intentionally omit participant identity. The
+        # dispatch path must rehydrate the actual actor from MessageEvent; if it
+        # cannot, fail closed before any stateful command runs even when slash
+        # policy is unconfigured. Keep only read-only diagnostics available.
+        if not getattr(source, "user_id", None) and canonical_cmd not in {
+            "help",
+            "status",
+            "whoami",
+        }:
+            logger.info(
+                "Slash command /%s denied for %s (missing actor identity)",
+                canonical_cmd,
+                source.platform.value if source and source.platform else "?",
+            )
+            return f"⛔ /{canonical_cmd} requires an identifiable user."
+        policy = _policy_for_source(gateway_config or self.config, source)
         if not policy.enabled or policy.can_run(source.user_id, canonical_cmd):
             return None
         logger.info(
@@ -22927,7 +23039,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             "5. /topic <id> inside a topic restores an old session into it."
         )
 
-    async def _disable_telegram_topic_mode_for_chat(self, source: SessionSource) -> str:
+    async def _disable_telegram_topic_mode_for_chat(
+        self, source: SessionSource, *, actor_user_id: str
+    ) -> str:
         """Cleanly disable topic mode for a chat via /topic off."""
         if not self._session_db:
             from hermes_state import format_session_db_unavailable
@@ -22939,7 +23053,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         try:
             currently_enabled = await self._session_db.is_telegram_topic_mode_enabled(
                 chat_id=chat_id,
-                user_id=str(source.user_id or ""),
+                user_id=actor_user_id,
             )
         except Exception:
             currently_enabled = False
@@ -22964,7 +23078,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         )
 
 
-    async def _telegram_topic_root_status_message(self, source: SessionSource) -> str:
+    async def _telegram_topic_root_status_message(
+        self, source: SessionSource, *, actor_user_id: Optional[str] = None
+    ) -> str:
         lines = [
             "Telegram multi-session topics are enabled.",
             "",
@@ -22976,7 +23092,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         try:
             sessions = await self._session_db.list_unlinked_telegram_sessions_for_user(
                 chat_id=str(source.chat_id),
-                user_id=str(source.user_id),
+                user_id=str(actor_user_id or source.user_id),
                 limit=10,
             )
         except Exception:
@@ -23010,7 +23126,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             ])
         return "\n".join(lines)
 
-    async def _restore_telegram_topic_session(self, event: MessageEvent, raw_session_id: str) -> str:
+    async def _restore_telegram_topic_session(
+        self,
+        event: MessageEvent,
+        raw_session_id: str,
+        *,
+        actor_user_id: str,
+    ) -> str:
         """Restore an existing Telegram-owned Hermes session into this topic."""
         source = event.source
         session_id = await self._session_db.resolve_session_id(raw_session_id.strip())
@@ -23022,7 +23144,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             return f"Session not found: {raw_session_id.strip()}"
         if str(session.get("source") or "") != "telegram":
             return "That session is not a Telegram session and cannot be restored into this topic."
-        if str(session.get("user_id") or "") != str(source.user_id):
+        if str(session.get("user_id") or "") != actor_user_id:
             return "That session does not belong to this Telegram user."
 
         linked = await self._session_db.is_telegram_session_linked_to_topic(session_id=session_id)
@@ -23039,7 +23161,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             await self._session_db.bind_telegram_topic(
                 chat_id=str(source.chat_id),
                 thread_id=str(source.thread_id),
-                user_id=str(source.user_id),
+                user_id=actor_user_id,
                 session_key=session_key,
                 session_id=session_id,
                 managed_mode="restored",

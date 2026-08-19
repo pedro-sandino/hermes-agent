@@ -1186,27 +1186,21 @@ class TelegramAdapter(BasePlatformAdapter):
         if not normalized_user_id:
             return False
 
-        runner = getattr(getattr(self, "_message_handler", None), "__self__", None)
-        auth_fn = getattr(runner, "_is_user_authorized", None)
+        auth_fn = getattr(self, "_authorization_check", None)
         if callable(auth_fn):
             try:
-                from gateway.session import SessionSource
-
                 normalized_chat_type = str(chat_type or "dm").strip().lower() or "dm"
                 if normalized_chat_type == "private":
                     normalized_chat_type = "dm"
                 elif normalized_chat_type == "supergroup":
                     normalized_chat_type = "forum" if thread_id is not None else "group"
-
-                source = SessionSource(
-                    platform=Platform.TELEGRAM,
-                    chat_id=str(chat_id or normalized_user_id),
-                    chat_type=normalized_chat_type,
-                    user_id=normalized_user_id,
-                    user_name=str(user_name).strip() if user_name else None,
-                    thread_id=str(thread_id) if thread_id is not None else None,
+                return bool(
+                    auth_fn(
+                        normalized_user_id,
+                        normalized_chat_type,
+                        str(chat_id or normalized_user_id),
+                    )
                 )
-                return bool(auth_fn(source))
             except Exception:
                 logger.debug(
                     "[Telegram] Falling back to env-only callback auth for user %s",
@@ -6649,6 +6643,65 @@ class TelegramAdapter(BasePlatformAdapter):
 
         return InlineKeyboardMarkup(rows), page_meta["page_info"]
 
+    def _model_picker_callback_actor_source(self, query):
+        """Build an actor-bearing source for model-picker authorization only."""
+        from gateway.session import SessionSource
+
+        user = getattr(query, "from_user", None)
+        message = getattr(query, "message", None)
+        chat = getattr(message, "chat", None)
+        user_id = str(getattr(user, "id", "") or "").strip()
+        chat_id = str(getattr(message, "chat_id", "") or "").strip()
+        if not user_id or not chat_id or chat is None:
+            return None
+
+        chat_type = str(getattr(chat, "type", "dm") or "dm").strip().lower()
+        thread_id_raw = getattr(message, "message_thread_id", None)
+        if chat_type == "private":
+            chat_type = "dm"
+        elif chat_type == "supergroup":
+            chat_type = "forum" if thread_id_raw is not None else "group"
+        user_name = (
+            str(
+                getattr(user, "username", "")
+                or getattr(user, "full_name", "")
+                or getattr(user, "first_name", "")
+                or ""
+            ).strip()
+            or None
+        )
+        return SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id=chat_id,
+            chat_type=chat_type,
+            user_id=user_id,
+            user_name=user_name,
+            thread_id=str(thread_id_raw) if thread_id_raw is not None else None,
+        )
+
+    def _is_model_picker_callback_authorized(self, query) -> bool:
+        """Apply Telegram intake auth and the runner's /model slash policy."""
+        source = self._model_picker_callback_actor_source(query)
+        if source is None:
+            return False
+        if not self._is_callback_user_authorized(
+            source.user_id,
+            chat_id=source.chat_id,
+            chat_type=source.chat_type,
+            thread_id=source.thread_id,
+            user_name=source.user_name,
+        ):
+            return False
+
+        slash_check = getattr(self, "_slash_access_check", None)
+        if not callable(slash_check):
+            return False
+        try:
+            return slash_check(source, "model") is None
+        except Exception:
+            logger.debug("[Telegram] Model picker slash-access check failed", exc_info=True)
+            return False
+
     async def _handle_model_picker_callback(
         self, query, data: str, chat_id: str
     ) -> None:
@@ -6656,6 +6709,14 @@ class TelegramAdapter(BasePlatformAdapter):
         state = self._model_picker_state.get(chat_id)
         if not state:
             await query.answer(text="Picker expired — use /model again.")
+            return
+
+        # Inline callbacks bypass normal MessageEvent dispatch, so reconstruct
+        # the tapping actor and apply both Telegram authorization and the exact
+        # /model slash-command policy before navigation or final selection.
+        # Missing callback identity and unavailable policy context fail closed.
+        if not self._is_model_picker_callback_authorized(query):
+            await query.answer(text="⛔ You are not authorized to change this setting.")
             return
 
         try:
@@ -9076,6 +9137,19 @@ class TelegramAdapter(BasePlatformAdapter):
             return False
         return True
 
+    def _is_bare_bot_command(self, message: Message) -> bool:
+        """Return whether Telegram marked a slash command with no @bot target."""
+        text = getattr(message, "text", None) or ""
+        for entity in getattr(message, "entities", None) or []:
+            if str(getattr(entity, "type", "")) != "bot_command":
+                continue
+            try:
+                token = text[entity.offset : entity.offset + entity.length]
+            except (AttributeError, TypeError):
+                continue
+            return token.startswith("/") and "@" not in token
+        return False
+
     def _telegram_group_observe_shared_source(self, source):
         """Return a chat/topic-scoped source for observed Telegram group context."""
         return dataclasses.replace(source, user_id=None, user_name=None, user_id_alt=None)
@@ -9112,15 +9186,14 @@ class TelegramAdapter(BasePlatformAdapter):
         observe_prompt = self._telegram_group_observe_channel_prompt()
         channel_prompt = f"{event.channel_prompt}\n\n{observe_prompt}" if event.channel_prompt else observe_prompt
         if event.message_type == MessageType.COMMAND:
-            # Commands must retain the original source (with user_id) so
-            # slash-access control (_check_slash_access) can identify the
-            # sender.  Replacing the source with an anonymised shared source
-            # (user_id=None) causes admin-only commands like /new to be
-            # denied even when the sender is an admin, because
-            # SlashAccessPolicy.is_admin(None) is always False.
-            # Still inject channel_prompt for group context.
+            # Route commands through the same shared source as observed and
+            # addressed group turns. The actual sender remains on
+            # MessageEvent.user_id/user_name for slash access control; keeping
+            # it on SessionSource would make /new, /status, etc. target a
+            # per-user shadow session instead of the visible group transcript.
             return dataclasses.replace(
                 event,
+                source=shared_source,
                 channel_prompt=channel_prompt,
             )
         return dataclasses.replace(
@@ -9451,6 +9524,18 @@ class TelegramAdapter(BasePlatformAdapter):
         if self._telegram_is_free_response_topic(message):
             return True
         if not self._telegram_require_mention():
+            return True
+        # In an explicitly allowed observe/shared group, bare Telegram slash
+        # commands target this bot just like /command@this_bot. Foreign-bot
+        # commands were rejected by the exclusive-mention gate above. Keeping
+        # this exception scoped to observe mode preserves legacy per-user group
+        # trigger behavior everywhere else.
+        if (
+            is_command
+            and self._telegram_observe_unmentioned_group_messages()
+            and chat_id_str in self._telegram_observe_allowed_chats()
+            and self._is_bare_bot_command(message)
+        ):
             return True
         if self._is_reply_to_bot(message):
             return True
@@ -10525,6 +10610,8 @@ class TelegramAdapter(BasePlatformAdapter):
         return MessageEvent(
             text=message.text or "",
             message_type=msg_type,
+            user_id=source.user_id,
+            user_name=source.user_name,
             source=source,
             raw_message=message,
             message_id=str(message.message_id),
