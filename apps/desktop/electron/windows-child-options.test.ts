@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 
 import { test } from 'vitest'
 
-import { forceStopBackendChild, isLiveProcessRoot, stopBackendChild, stopBackendTreesForUpdate } from './backend-child'
+import { forceStopBackendChild, stopBackendChild, stopBackendTreesForUpdate } from './backend-child'
 import { hiddenWindowsChildOptions } from './windows-child-options'
 
 test('hiddenWindowsChildOptions adds windowsHide:true on Windows when unset', () => {

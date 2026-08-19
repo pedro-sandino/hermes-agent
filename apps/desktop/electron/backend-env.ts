@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 
 // Match the POSIX fallback surface used by the Python terminal environment.
@@ -118,26 +119,59 @@ function normalizeHermesHomeRoot(hermesHome, { pathModule = pathModuleForPlatfor
   return resolved
 }
 
+function desktopProcessAuthorityBootstrapDirs(
+  pythonPathEntries,
+  { platform = process.platform, pathModule = pathModuleForPlatform(platform) }: any = {}
+) {
+  if (platform !== 'win32') {
+    return []
+  }
+
+  return pythonPathEntries
+    .filter(Boolean)
+    .map(root => pathModule.join(root, 'hermes_cli', 'desktop_bootstrap'))
+}
+
 function buildDesktopBackendEnv({
   hermesHome,
   pythonPathEntries = [],
   venvRoot,
   currentEnv = process.env,
   platform = process.platform,
-  pathModule = pathModuleForPlatform(platform)
+  pathModule = pathModuleForPlatform(platform),
+  authorityGeneration = randomUUID(),
+  parentPid = process.pid,
+  parentStartedAtMs = Math.round(Date.now() - process.uptime() * 1000)
 }: any = {}) {
   const delimiter = delimiterForPlatform(platform)
   const currentPythonPath = currentEnv?.PYTHONPATH || ''
   const key = pathEnvKey(currentEnv, platform)
+  const authorityBootstrapDirs = desktopProcessAuthorityBootstrapDirs(pythonPathEntries, {
+    platform,
+    pathModule
+  })
+  const processAuthority =
+    platform === 'win32'
+      ? {
+          HERMES_DESKTOP_PARENT_PID: String(parentPid),
+          HERMES_DESKTOP_PARENT_STARTED_AT_MS: String(parentStartedAtMs),
+          HERMES_DESKTOP_PROCESS_AUTHORITY: 'windows-job-v1',
+          HERMES_DESKTOP_PROCESS_GENERATION: String(authorityGeneration)
+        }
+      : {}
 
   return {
-    PYTHONPATH: appendUniquePathEntries([...pythonPathEntries, currentPythonPath], { delimiter }),
+    ...processAuthority,
+    PYTHONPATH: appendUniquePathEntries(
+      [authorityBootstrapDirs, pythonPathEntries, currentPythonPath],
+      { delimiter }
+    ),
     // Force PEP 540 UTF-8 mode in the spawned Python backend so its stdio and
     // subprocess defaults are UTF-8 even on non-UTF-8 Windows locales (GBK,
     // cp1252, ...). hermes_bootstrap sets this inside the child too, but only
     // after import — anything emitted earlier (interpreter startup errors,
     // pre-bootstrap tracebacks) still decodes with the locale default without
-    // this. User's explicit setting wins. Re-port of PR #56499 (echoriver89).
+    // this. User's explicit setting wins.
     PYTHONUTF8: currentEnv?.PYTHONUTF8 ?? '1',
     [key]: buildDesktopBackendPath({
       hermesHome,
@@ -154,6 +188,7 @@ export {
   buildDesktopBackendEnv,
   buildDesktopBackendPath,
   delimiterForPlatform,
+  desktopProcessAuthorityBootstrapDirs,
   hermesManagedNodePathEntries,
   normalizeHermesHomeRoot,
   pathEnvKey,

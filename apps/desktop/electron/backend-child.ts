@@ -7,10 +7,10 @@
  * rejected. If no owner survives, callers must leave residue and abort the
  * operation rather than rediscovering and killing by PID (#89614).
  *
- * Tree-wide force-stop belongs in a platform authority created at spawn time:
- * a retained Windows Job Object handle or a retained POSIX process-group
- * owner. Until that authority lands, direct-child shutdown plus abort-on-lock
- * is the safe P1 policy.
+ * Tree-wide teardown is owned by the generation-bound Windows Job Object
+ * installed inside each Desktop backend at Python startup. Closing that job
+ * handle terminates the backend and every descendant without any later PID
+ * lookup. The retained ChildProcess remains the Electron-side root authority.
  */
 
 export interface BackendProcessRoot {
@@ -49,6 +49,7 @@ function signalRetainedChild(child: KillableChild | null | undefined, signal: No
   if (!child || !isLiveProcessRoot(child) || typeof child.kill !== 'function') {
     return false
   }
+
   try {
     return child.kill(signal) !== false
   } catch {
@@ -61,6 +62,7 @@ export function stopBackendChild(child: KillableChild | null | undefined): boole
   if (!child || child.killed) {
     return false
   }
+
   return signalRetainedChild(child, 'SIGTERM')
 }
 
@@ -71,9 +73,10 @@ export function forceStopBackendChild(child: KillableChild | null | undefined): 
 
 /**
  * Begin update teardown without ever converting ownership into a PID.
- * Descendants that survive direct-child shutdown keep the shim locked; the
- * caller must then abort the update. That residue is deliberate containment
- * until a retained Job Object/process-group authority owns the full tree.
+ * The primary and every pooled backend own generation-bound Job Objects, so
+ * terminating their retained roots closes the corresponding job handles and
+ * reaps descendants. If a root cannot be signalled, the caller's shim-lock
+ * check still aborts the update rather than rediscovering a PID.
  */
 export async function stopBackendTreesForUpdate(
   primary: KillableChild | null | undefined,

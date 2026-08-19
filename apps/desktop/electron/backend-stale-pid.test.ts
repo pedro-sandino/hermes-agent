@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
 
 import { test } from 'vitest'
 
@@ -12,6 +11,7 @@ const live = (pid: number, kill: (signal: NodeJS.Signals) => unknown = () => tru
   pid,
   signalCode: null
 })
+
 const exited = (pid: number, kill: (signal: NodeJS.Signals) => unknown = () => true, code = 0) => ({
   exitCode: code,
   kill,
@@ -19,6 +19,7 @@ const exited = (pid: number, kill: (signal: NodeJS.Signals) => unknown = () => t
   pid,
   signalCode: null
 })
+
 const signalled = (pid: number, kill: (signal: NodeJS.Signals) => unknown = () => true, signalCode = 'SIGTERM') => ({
   exitCode: null,
   kill,
@@ -60,6 +61,7 @@ test('null / undefined child is a no-op', () => {
 test('already-killed child is a no-op', () => {
   const signals: string[] = []
   const child = signalled(4242, signal => signals.push(signal))
+
   assert.equal(stopBackendChild(child), false)
   assert.deepEqual(signals, [])
 })
@@ -67,6 +69,7 @@ test('already-killed child is a no-op', () => {
 test('graceful stop signals the retained owner and never accepts a pid mutator', () => {
   const signals: string[] = []
   const child = live(1234, signal => signals.push(signal))
+
   assert.equal(stopBackendChild(child), true)
   assert.deepEqual(signals, ['SIGTERM'])
 })
@@ -74,6 +77,7 @@ test('graceful stop signals the retained owner and never accepts a pid mutator',
 test('forceful stop sends SIGKILL through the retained owner', () => {
   const signals: string[] = []
   const child = live(5678, signal => signals.push(signal))
+
   assert.equal(forceStopBackendChild(child), true)
   assert.deepEqual(signals, ['SIGKILL'])
 })
@@ -82,13 +86,14 @@ test('child.kill throwing is swallowed (best-effort retained-owner signal)', () 
   const child = live(9, () => {
     throw new Error('EPERM')
   })
+
   assert.equal(stopBackendChild(child), false)
 })
 
 test('stopBackendTreesForUpdate delegates to stopBackendChild then pool', async () => {
   const calls: string[] = []
-  const poolChild = live(2001, signal => calls.push(`pool:${signal}`))
   const primaryChild = live(2002, signal => calls.push(`primary:${signal}`))
+
   await stopBackendTreesForUpdate(primaryChild, {
     stopAllPoolBackends: () => {
       calls.push('pool-stopped')
@@ -101,6 +106,7 @@ test('stopBackendTreesForUpdate delegates to stopBackendChild then pool', async 
 test('stopBackendTreesForUpdate with no pool callback still signals primary', async () => {
   const signals: string[] = []
   const primaryChild = live(3003, signal => signals.push(signal))
+
   await stopBackendTreesForUpdate(primaryChild, {
     stopAllPoolBackends: () => undefined
   })
@@ -108,8 +114,7 @@ test('stopBackendTreesForUpdate with no pool callback still signals primary', as
 })
 
 test('pid-only child (no kill fn) is refused', () => {
-  const signals: string[] = []
   const pidOnly = { exitCode: null, pid: 9999, signalCode: null }
+
   assert.equal(stopBackendChild(pidOnly as any), false)
-  assert.deepEqual(signals, [])
 })
