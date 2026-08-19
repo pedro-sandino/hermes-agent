@@ -1,31 +1,22 @@
-"""Regression for #90089 Part 2 — pinned model/provider intermittently
-ignored on manual cron runs.
+"""Regression for #90089 Part 2 — provider/model fallback atomicity.
 
-Root cause: when the primary provider resolution fails transiently (auth
-blip, network hiccup), the fallback chain in ``run_job`` unconditionally
-overwrites ``model = fb_model`` (line ~5400) — even when the job has an
-explicit ``model`` pin.  This means a job pinned to ``glm-4.5-air`` /
-``zai`` that hits a transient zai auth failure falls back to a different
-provider AND model, silently ignoring the pin.  The intermittent nature
-matches: only the runs where the primary provider resolution failed
-exhibited the bug.
+The reported manual-run path intermittently ignored a job's pinned
+``zai/glm-4.5-air`` route when primary provider resolution failed. A fallback
+must select one configured provider/model pair; preserving one pinned axis while
+swapping the other creates a synthetic route that was never configured or
+validated.
 
-Fix: the fallback chain must not swap the model when the job has an
-explicit ``job["model"]`` pin.  The provider can still fall back (the
-credentials are gone), but the model pin is preserved so the operator's
-intent is respected — the fallback provider simply receives the pinned
-model name (which may or may not be available there, but at least the pin
-is not silently discarded).
+These tests assert both axes. Incompatible explicit pins fail closed, while
+unpinned jobs and partially pinned jobs may use only a configured fallback route
+that satisfies every explicit pin. Provider aliases are compared canonically.
 """
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import pytest
-
-import sys
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 from cron.scheduler import run_job
@@ -56,11 +47,10 @@ def _run_with_fallback(
     tmp_path,
     config_model="global-default-model",
 ):
-    """Drive run_job where the primary provider resolution raises and the
-    fallback chain is walked.  Returns (success, output, error, model_used).
+    """Drive primary-resolution failure through the configured fallback route.
 
-    ``model_used`` is the model string passed to AIAgent — the thing that
-    actually determines which model the run uses.
+    Returns ``(success, output, error, model_used, provider_used)`` where the
+    last two values are the exact pair passed to ``AIAgent``.
     """
     config_yaml = f"model:\n  default: {config_model}\n  provider: {primary_provider}\n"
     config_yaml += (
@@ -90,7 +80,7 @@ def _run_with_fallback(
     def _resolve(**kwargs):
         call_count[0] += 1
         # First call (primary resolution) always raises to trigger the
-        # fallback chain.  Subsequent calls (fallback entries) succeed.
+        # fallback chain. Subsequent calls (fallback entries) succeed.
         if call_count[0] == 1 and primary_raises:
             raise primary_raises
         return {
@@ -129,7 +119,6 @@ def _run_with_fallback(
         captured_agent_kwargs.get("model", ""),
         captured_agent_kwargs.get("provider", ""),
     )
-
 
 
 class TestProviderModelFallbackAtomicity:
