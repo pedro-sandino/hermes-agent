@@ -3126,15 +3126,14 @@ async function deliverRemoteRosterMentions(bots, userText, sender) {
   const senderHandle = String(sender?.handle || senderName).trim()
 
   for (const bot of bots) {
-    const connectionId = String(bot?.connectionId || '').trim()
-    const profile = String(bot?.name || '').trim() || 'default'
+    const route = botConnectionRoute(bot)
 
-    if (!connectionId || connectionId === 'local') {
+    if (!route) {
       continue
     }
 
-    const route = { connectionId, mode: 'remote', profile, targetProfile: profile }
-    const label = bot.connectionLabel || connectionId
+    const profile = route.profile
+    const label = bot.connectionLabel || route.connectionId
 
     try {
       const { runtime, stored } = await ensureRemoteCanonicalChat(route, profile)
@@ -3201,18 +3200,19 @@ function botRosterKey(bot) {
 // active-gateway door. Feature-detected: older desktops without
 // requestProfile simply have no remote routes (callers fall back / disable).
 
-/** Route descriptor for a bot on another connection, or null for the local /
- *  active source (or when the desktop can't route). */
+/** Route descriptor for a bot on another connection, including This device
+ *  while a remote gateway is active; null only for the active source (or when
+ *  the desktop can't route). */
 function botConnectionRoute(bot) {
   const id = String(bot?.connectionId || '').trim()
 
-  if (!bot?.remoteSource || !id || id === 'local' || typeof host.requestProfile !== 'function') {
+  if (!bot?.remoteSource || !id || typeof host.requestProfile !== 'function') {
     return null
   }
 
   const profile = String(bot?.name || '').trim() || 'default'
 
-  return { connectionId: id, mode: 'remote', profile, targetProfile: profile }
+  return { connectionId: id, mode: id === 'local' ? 'local' : 'remote', profile, targetProfile: profile }
 }
 
 /** Gateway RPC on the bot's OWN source: requestProfile for remote rows,
@@ -3609,29 +3609,32 @@ function groupLastActivity(room) {
   return log.length ? log[log.length - 1].at || 0 : 0
 }
 
-/** Seat a group's member roster: local bots whose meta names the group, plus
- *  the room record's stored descriptors (remote members can't ride bot-meta).
+/** Seat a group's member roster. New rooms persist every source-qualified
+ *  member, so that durable list is authoritative across gateway switches;
+ *  name-keyed bot metadata is only a compatibility fallback for legacy rooms.
  *  Prefers the LIVE roster row for a stored descriptor when present. */
 function groupChatMemberBots(group, roster, metaByName) {
-  const local = (roster || []).filter(
-    bot => !bot.remoteSource && botGroups(botRosterMeta(bot, metaByName)).includes(group)
-  )
   const stored = ($groupChats.get()[group] || {}).members || []
-  const seated = new Set(local.map(botRosterKey))
-  const remote = []
 
-  for (const descriptor of stored) {
-    const key = botRosterKey(descriptor)
+  if (stored.length) {
+    const seated = new Set()
+    const members = []
 
-    if (seated.has(key)) {
-      continue
+    for (const descriptor of stored) {
+      const key = botRosterKey(descriptor)
+
+      if (seated.has(key)) {
+        continue
+      }
+
+      seated.add(key)
+      members.push((roster || []).find(bot => botRosterKey(bot) === key) || descriptor)
     }
 
-    seated.add(key)
-    remote.push((roster || []).find(bot => botRosterKey(bot) === key) || descriptor)
+    return members
   }
 
-  return [...local, ...remote]
+  return (roster || []).filter(bot => !bot.remoteSource && botGroups(botRosterMeta(bot, metaByName)).includes(group))
 }
 
 /** Persist source-qualified identities for every selected member. The active
@@ -9544,6 +9547,12 @@ function GroupRow({ active, group, members, needsYou, onOpen }) {
   })
 }
 
+/** Group rooms may span registered connections, so the creation affordance is
+ * available as soon as the full union roster contains two bots. */
+function canCreateGroupChat(roster) {
+  return Array.isArray(roster) && roster.length >= 2
+}
+
 function BotsPane() {
   const { data, error, isLoading, refetch } = useRoster()
   const gatewayState = useValue(host.state.gateway)
@@ -9735,7 +9744,7 @@ function BotsPane() {
                         children: [jsx(Codicon, { name: 'hubot', className: 'mr-1.5' }), 'New Agent']
                       }),
                       jsxs(DropdownMenuItem, {
-                        disabled: activeSourceRoster.length < 2,
+                        disabled: !canCreateGroupChat(roster),
                         onSelect: () => setGroupCreateOpen(true),
                         children: [jsx(Codicon, { name: 'organization', className: 'mr-1.5' }), 'New Group Chat']
                       })

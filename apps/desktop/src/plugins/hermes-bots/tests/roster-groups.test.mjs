@@ -101,28 +101,50 @@ test('groupLastActivity: newest room-log timestamp, 0 for silence', () => {
   assert.equal(groupLastActivity(undefined), 0)
 })
 
-test('groupChatMemberBots: seats local meta members plus stored remote descriptors, preferring live rows', () => {
+test('groupChatMemberBots: durable room members stay authoritative across a gateway switch', () => {
   const { groupChatMemberBots, $groupChats } = load()
   const roster = [
-    { name: 'researcher' },
-    { name: 'builder' },
-    { name: 'spark', remoteSource: true, connectionId: 'c1', sourceScoped: true }
+    { name: 'default', handle: 'default-this-device', connectionId: 'local' },
+    { name: 'lokay', handle: 'lokay-this-device', connectionId: 'local' },
+    { name: 'default', handle: 'default-houseofmarvin', remoteSource: true, connectionId: 'houseofmarvin' }
   ]
   $groupChats.set({
-    Research: {
+    'Marvin, Lokay': {
       log: [],
-      members: [{ name: 'spark', remoteSource: true, connectionId: 'c1', sourceScoped: true }]
+      members: [
+        { name: 'default', handle: 'default-houseofmarvin', remoteSource: true, connectionId: 'houseofmarvin' },
+        { name: 'lokay', handle: 'lokay-this-device', remoteSource: true, connectionId: 'local' }
+      ]
     }
   })
+
+  const members = groupChatMemberBots('Marvin, Lokay', roster, {
+    // Name-keyed metadata from the previously active gateway must not seat the
+    // new gateway's same-named default profile as a phantom third member.
+    default: { group: 'Marvin, Lokay' },
+    lokay: { group: 'Marvin, Lokay' }
+  })
+
+  assert.equal(
+    JSON.stringify(members.map(m => `${m.connectionId}::${m.name}`)),
+    JSON.stringify(['houseofmarvin::default', 'local::lokay'])
+  )
+  assert.equal(members[0], roster[2])
+  assert.equal(members[1], roster[1])
+})
+
+test('groupChatMemberBots: legacy rooms without durable members still use local bot metadata', () => {
+  const { groupChatMemberBots, $groupChats } = load()
+  const roster = [{ name: 'researcher' }, { name: 'builder' }]
+
+  $groupChats.set({ Research: { log: [], members: [] } })
 
   const members = groupChatMemberBots('Research', roster, {
     researcher: { group: 'Research' },
     builder: { groups: ['Ops', 'Research'], group: 'Ops' }
   })
 
-  assert.equal(JSON.stringify(members.map(m => m.name)), JSON.stringify(['researcher', 'builder', 'spark']))
-  // The LIVE roster row was preferred over the stored descriptor.
-  assert.equal(members[2], roster[2])
+  assert.equal(JSON.stringify(members.map(m => m.name)), JSON.stringify(['researcher', 'builder']))
 })
 
 test('durableGroupChatMembers: retains active and remote source identities', () => {
