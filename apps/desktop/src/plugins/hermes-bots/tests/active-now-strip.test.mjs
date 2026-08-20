@@ -164,7 +164,7 @@ test('activeBots ignores a finished worker outside the liveness window', () => {
 test('ActiveNowStrip renders above the roster, is a live region, and is click-accessible', () => {
   // Strip is placed between the pane header and the search field.
   const headerEnd = source.indexOf("children: 'Bots'")
-  const searchField = source.indexOf("placeholder: 'Search bots…'")
+  const searchField = source.indexOf("placeholder: 'Search bots and group chats…'")
   assert.ok(headerEnd >= 0 && searchField > headerEnd)
 
   const stripStart = source.indexOf('jsx(ActiveNowStrip')
@@ -172,14 +172,25 @@ test('ActiveNowStrip renders above the roster, is a live region, and is click-ac
 
   // Live region announces membership changes politely.
   assert.match(source, /'aria-live': 'polite'/)
-  // Chips are real buttons (keyboard/click accessible), reuse BotFace, and
-  // open the canonical chat via the same path as roster rows.
-  assert.match(source, /jsx\('button', \{\s*type: 'button',\s*title: `Open \$\{label\}'s chat`/)
-  // The key rides as jsx()'s third argument — the ONLY form React treats as
-  // a list key; a `key:` prop leaves chips unkeyed (index identity).
-  assert.match(source, /\}, botRosterKey\(bot\)\)\s*\}\)\s*\]\s*\}\)\s*\}\s*\/\*\* Assign a bot to a group/s)
+  // Chips use the shared Tip component, remain keyboard/click accessible,
+  // and open the canonical chat via the same path as roster rows.
+  assert.match(source, /label: `Open \$\{label\}'s chat`/)
+  assert.match(source, /'aria-label': `Open \$\{label\}'s chat`/)
+  // The key rides as jsx()'s third argument so React keeps chip identity.
+  assert.match(source, /botRosterKey\(bot\)\s*\)\s*\}\)\s*\]\s*\}\)\s*\}\s*\/\*\* Assign a bot to a group/s)
   assert.match(source, /jsx\(BotFace,\s*\{[\s\S]*?mood: 'work'/)
-  assert.match(source, /let pinnedChat = botRosterMeta\(bot, allMeta\)\?\.chat/)
-  assert.match(source, /await prepareBotSource\(bot, pinnedChat\)/)
-  assert.match(source, /bot\.preferred_session \|\| bot\.last_session/)
+  // Chips open through the SAME owner-routed path as roster rows — one
+  // implementation, so a chip can never take a shortcut a row does not.
+  assert.match(source, /onOpen: bot => void openRosterBot\(bot\)/)
+
+  // That shared path still activates the bot's own source BEFORE any
+  // canonical-chat RPC, and previews the session the click will land on.
+  const openStart = source.indexOf('async function openRosterBot(')
+  assert.ok(openStart >= 0)
+  const open = source.slice(openStart, openStart + 3000)
+
+  assert.match(open, /const meta = botRosterMeta\(bot, \$botMeta\.get\(\)\)/)
+  assert.match(open, /let pinnedChat = meta\?\.chat/)
+  assert.match(open, /await prepareBotSource\(bot, pinnedChat\)/)
+  assert.match(open, /bot\.preferred_session \|\| bot\.last_session/)
 })
