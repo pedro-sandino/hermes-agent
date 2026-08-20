@@ -44,6 +44,9 @@ _ALLOWED_LIFETIMES = {
 _GENERATION_RE = re.compile(r"^[A-Za-z0-9._-]{16,128}$")
 _DEFAULT_GRACE_SECONDS = 5.0
 _DEFAULT_FORCE_SECONDS = 2.0
+_SIGKILL = getattr(signal, "SIGKILL", signal.SIGTERM)
+_SIGHUP = getattr(signal, "SIGHUP", None)
+_SIGUSR2 = getattr(signal, "SIGUSR2", None)
 
 
 class ProcessAuthorityError(RuntimeError):
@@ -183,21 +186,21 @@ def _install_descendant_guard() -> None:
                     "direct setsid() escapes retained Desktop authority; use a receipted child transfer"
                 )
 
-            os.setsid = guarded_setsid  # type: ignore[assignment]
+            setattr(os, "setsid", guarded_setsid)
         if _original_setpgid is not None:
             def guarded_setpgid(_pid: int, _pgid: int) -> None:
                 raise ProcessAuthorityError(
                     "direct setpgid() escapes retained Desktop authority; use a receipted child transfer"
                 )
 
-            os.setpgid = guarded_setpgid  # type: ignore[assignment]
+            setattr(os, "setpgid", guarded_setpgid)
         if _original_setpgrp is not None:
             def guarded_setpgrp() -> None:
                 raise ProcessAuthorityError(
                     "direct setpgrp() escapes retained Desktop authority; use a receipted child transfer"
                 )
 
-            os.setpgrp = guarded_setpgrp  # type: ignore[assignment]
+            setattr(os, "setpgrp", guarded_setpgrp)
 
         def wrap_posix_spawn(original):
             if original is None:
@@ -215,16 +218,16 @@ def _install_descendant_guard() -> None:
             return guarded
 
         if _original_posix_spawn is not None:
-            os.posix_spawn = wrap_posix_spawn(_original_posix_spawn)  # type: ignore[assignment]
+            setattr(os, "posix_spawn", wrap_posix_spawn(_original_posix_spawn))
         if _original_posix_spawnp is not None:
-            os.posix_spawnp = wrap_posix_spawn(_original_posix_spawnp)  # type: ignore[assignment]
+            setattr(os, "posix_spawnp", wrap_posix_spawn(_original_posix_spawnp))
 
         _guard_installed = True
 
 
 def _signal_group(pgid: int, sig: int) -> None:
     try:
-        os.killpg(pgid, sig)
+        getattr(os, "killpg")(pgid, sig)
     except ProcessLookupError:
         return
     except PermissionError as exc:
@@ -260,19 +263,19 @@ def _exit_from_status(status: int) -> None:
 
 def _stop_scope(child_pid: int, *, force: bool) -> int:
     if force:
-        _signal_group(child_pid, signal.SIGKILL)
+        _signal_group(child_pid, _SIGKILL)
         status = _wait_child(child_pid, _DEFAULT_FORCE_SECONDS)
     else:
         _signal_group(child_pid, signal.SIGTERM)
         status = _wait_child(child_pid, _DEFAULT_GRACE_SECONDS)
         if status is None:
-            _signal_group(child_pid, signal.SIGKILL)
+            _signal_group(child_pid, _SIGKILL)
             status = _wait_child(child_pid, _DEFAULT_FORCE_SECONDS)
 
     if status is None:
         # The root is still retained, so this second mutation remains bound to
         # the same process group generation.
-        _signal_group(child_pid, signal.SIGKILL)
+        _signal_group(child_pid, _SIGKILL)
         status = _wait_child(child_pid, _DEFAULT_FORCE_SECONDS)
     return 1 if status is None else status
 
@@ -288,8 +291,9 @@ def _run_supervisor(spec: AuthoritySpec, child_pid: int) -> None:
 
     signal.signal(signal.SIGTERM, request_graceful)
     signal.signal(signal.SIGINT, request_graceful)
-    signal.signal(signal.SIGHUP, request_force)
-    signal.signal(signal.SIGUSR2, request_force)
+    for force_signal in (_SIGHUP, _SIGUSR2):
+        if force_signal is not None:
+            signal.signal(force_signal, request_force)
 
     while True:
         try:
@@ -300,7 +304,7 @@ def _run_supervisor(spec: AuthoritySpec, child_pid: int) -> None:
         if waited == child_pid:
             # A process group cannot be reused while it still has members. Kill
             # any contained descendants before releasing the terminal receipt.
-            _signal_group(child_pid, signal.SIGKILL)
+            _signal_group(child_pid, _SIGKILL)
             _exit_from_status(status)
 
         if os.getppid() != spec.parent_pid:
@@ -309,7 +313,7 @@ def _run_supervisor(spec: AuthoritySpec, child_pid: int) -> None:
 
         if requested:
             status = _stop_scope(child_pid, force=requested[-1] == "force")
-            _signal_group(child_pid, signal.SIGKILL)
+            _signal_group(child_pid, _SIGKILL)
             _exit_from_status(status)
 
         time.sleep(0.05)
@@ -343,10 +347,15 @@ def install_posix_process_authority(
             f"observed {os.getppid()}"
         )
 
-    child_pid = os.fork()
+    fork = getattr(os, "fork", None)
+    if fork is None:
+        raise ProcessAuthorityError("POSIX process authority requires fork()")
+    child_pid = fork()
     if child_pid == 0:
         try:
-            pgid = _original_setsid() if _original_setsid is not None else os.setsid()
+            if _original_setsid is None:
+                raise ProcessAuthorityError("POSIX process authority requires setsid()")
+            pgid = _original_setsid()
             if pgid is None:
                 pgid = os.getpgrp()
         except Exception:
@@ -370,15 +379,15 @@ def _reset_process_authority_for_tests() -> None:
         if _guard_installed:
             subprocess.Popen.__init__ = _original_popen_init  # type: ignore[assignment]
             if _original_setsid is not None:
-                os.setsid = _original_setsid  # type: ignore[assignment]
+                setattr(os, "setsid", _original_setsid)
             if _original_setpgid is not None:
-                os.setpgid = _original_setpgid  # type: ignore[assignment]
+                setattr(os, "setpgid", _original_setpgid)
             if _original_setpgrp is not None:
-                os.setpgrp = _original_setpgrp  # type: ignore[assignment]
+                setattr(os, "setpgrp", _original_setpgrp)
             if _original_posix_spawn is not None:
-                os.posix_spawn = _original_posix_spawn  # type: ignore[assignment]
+                setattr(os, "posix_spawn", _original_posix_spawn)
             if _original_posix_spawnp is not None:
-                os.posix_spawnp = _original_posix_spawnp  # type: ignore[assignment]
+                setattr(os, "posix_spawnp", _original_posix_spawnp)
             _guard_installed = False
     while _child_liveness_fds:
         fd = _child_liveness_fds.pop()
