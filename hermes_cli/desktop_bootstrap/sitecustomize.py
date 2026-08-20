@@ -1,13 +1,23 @@
-"""Earliest bootstrap for Desktop-owned Windows backend process authority.
+"""Earliest process-authority bootstrap for Desktop-owned backends.
 
-Electron prepends this directory to ``PYTHONPATH`` only for a marked Windows
-backend launch. Python imports ``sitecustomize`` before executing
-``hermes_cli.main``, so the Job Object owns the process before Hermes imports
-code that can spawn descendants. Once the Desktop authority envelope exists,
-setup errors are deliberately allowed to abort startup: falling back to PID
-rediscovery would recreate #89614.
+Electron prepends this directory to ``PYTHONPATH`` only for marked Desktop
+backend launches. Python imports ``sitecustomize`` before ``hermes_cli.main``,
+so platform authority owns the complete execution scope before Hermes imports
+spawn-capable code. Marked setup failures deliberately abort startup.
 """
 
-from hermes_cli.windows_process_authority import install_windows_process_authority
+import os
+import sys
 
-install_windows_process_authority()
+mode = (os.environ.get("HERMES_DESKTOP_PROCESS_AUTHORITY") or "").strip()
+
+if mode == "windows-job-v1":
+    from hermes_cli.windows_process_authority import install_windows_process_authority
+
+    install_windows_process_authority()
+elif mode == "posix-session-v1":
+    from hermes_cli.posix_process_authority import install_posix_process_authority
+
+    install_posix_process_authority()
+elif mode:
+    raise RuntimeError(f"unsupported Desktop process authority mode: {mode!r} on {sys.platform}")

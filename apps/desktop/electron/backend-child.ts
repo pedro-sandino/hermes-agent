@@ -1,17 +1,32 @@
 /**
- * Fail-closed lifecycle control for desktop-owned backend children.
+ * Fail-closed lifecycle control for Desktop-owned backend execution scopes.
  *
- * A numeric PID is observation, never destructive authority. This module only
- * signals a retained ChildProcess-style owner whose lifecycle fields still say
- * it is live. Persisted or reconstructed `{ pid }` records are intentionally
- * rejected. If no owner survives, callers must leave residue and abort the
- * operation rather than rediscovering and killing by PID (#89614).
- *
- * Tree-wide teardown is owned by the generation-bound Windows Job Object
- * installed inside each Desktop backend at Python startup. Closing that job
- * handle terminates the backend and every descendant without any later PID
- * lookup. The retained ChildProcess remains the Electron-side root authority.
+ * A numeric PID is observation, never destructive authority. Electron signals
+ * only the retained ChildProcess object. Platform authority installed before
+ * `hermes_cli.main` expands that retained-root signal to the complete owned
+ * scope: a Windows Job Object or a POSIX session supervisor.
  */
+
+export const STOP_EXITED = 'Exited' as const
+export const STOP_ALREADY_EXITED = 'AlreadyExited' as const
+export const STOP_NO_AUTHORITY = 'NoAuthority' as const
+export const STOP_PERMISSION_DENIED = 'PermissionDenied' as const
+export const STOP_TIMED_OUT = 'TimedOut' as const
+
+export type BackendStopKind =
+  | typeof STOP_EXITED
+  | typeof STOP_ALREADY_EXITED
+  | typeof STOP_NO_AUTHORITY
+  | typeof STOP_PERMISSION_DENIED
+  | typeof STOP_TIMED_OUT
+
+export interface BackendStopResult {
+  readonly kind: BackendStopKind
+  readonly pid?: number | null
+  readonly exitCode?: number | null
+  readonly signalCode?: string | null
+  readonly detail?: string
+}
 
 export interface BackendProcessRoot {
   pid?: number | null
@@ -21,8 +36,9 @@ export interface BackendProcessRoot {
 
 export interface KillableChild extends BackendProcessRoot {
   killed?: boolean
-  /** Accepts NodeJS.Signals (e.g. 'SIGTERM', 'SIGKILL') to match ChildProcess.kill. */
   kill: (signal?: NodeJS.Signals | number | null) => unknown
+  once?: (event: 'exit', listener: (code: number | null, signal: string | null) => void) => unknown
+  removeListener?: (event: 'exit', listener: (...args: any[]) => void) => unknown
 }
 
 export interface StopBackendTreesForUpdateDeps {
@@ -30,11 +46,17 @@ export interface StopBackendTreesForUpdateDeps {
   stopAllPoolBackends: () => Promise<void> | void
 }
 
-/**
- * True only for a retained owner with a positive PID and explicit live
- * lifecycle state. Missing lifecycle fields mean there is no authority, not
- * that a legacy PID should be trusted.
- */
+function snapshot(child: KillableChild | null | undefined): Omit<BackendStopResult, 'kind'> {
+  return child
+    ? {
+        pid: child.pid,
+        exitCode: child.exitCode,
+        signalCode: child.signalCode
+      }
+    : {}
+}
+
+/** Missing lifecycle fields mean no authority, never a legacy fallback. */
 export function isLiveProcessRoot(root: BackendProcessRoot | null | undefined): boolean {
   return Boolean(
     root &&
@@ -45,43 +67,124 @@ export function isLiveProcessRoot(root: BackendProcessRoot | null | undefined): 
   )
 }
 
-function signalRetainedChild(child: KillableChild | null | undefined, signal: NodeJS.Signals): boolean {
-  if (!child || !isLiveProcessRoot(child) || typeof child.kill !== 'function') {
-    return false
+function signalRetainedChild(
+  child: KillableChild | null | undefined,
+  signal: NodeJS.Signals
+): BackendStopResult {
+  if (!child || typeof child.kill !== 'function') {
+    return { kind: STOP_NO_AUTHORITY, ...snapshot(child) }
+  }
+  if (!isLiveProcessRoot(child) || child.killed) {
+    return { kind: STOP_ALREADY_EXITED, ...snapshot(child) }
   }
 
   try {
-    return child.kill(signal) !== false
-  } catch {
-    return false
+    if (child.kill(signal) === false) {
+      return {
+        kind: STOP_PERMISSION_DENIED,
+        detail: `retained ChildProcess refused ${signal}`,
+        ...snapshot(child)
+      }
+    }
+    return { kind: STOP_EXITED, detail: `signalled retained owner with ${signal}`, ...snapshot(child) }
+  } catch (error) {
+    return {
+      kind: STOP_PERMISSION_DENIED,
+      detail: error instanceof Error ? error.message : String(error),
+      ...snapshot(child)
+    }
   }
 }
 
 /** Graceful stop through the retained owner only. */
-export function stopBackendChild(child: KillableChild | null | undefined): boolean {
-  if (!child || child.killed) {
-    return false
-  }
-
+export function requestBackendGracefulStop(
+  child: KillableChild | null | undefined
+): BackendStopResult {
   return signalRetainedChild(child, 'SIGTERM')
 }
 
-/** Forced direct-child stop through the same retained owner only. */
-export function forceStopBackendChild(child: KillableChild | null | undefined): boolean {
-  return signalRetainedChild(child, 'SIGKILL')
+/**
+ * Forced stop through the same retained owner. POSIX uses SIGUSR2 as the
+ * supervisor's non-PID force command; Windows uses SIGKILL, whose root exit
+ * closes the generation-bound Job and reaps descendants.
+ */
+export function requestBackendForceStop(
+  child: KillableChild | null | undefined,
+  platform = process.platform
+): BackendStopResult {
+  const signal: NodeJS.Signals = platform === 'win32' ? 'SIGKILL' : 'SIGUSR2'
+  return signalRetainedChild(child, signal)
 }
 
-/**
- * Begin update teardown without ever converting ownership into a PID.
- * The primary and every pooled backend own generation-bound Job Objects, so
- * terminating their retained roots closes the corresponding job handles and
- * reaps descendants. If a root cannot be signalled, the caller's shim-lock
- * check still aborts the update rather than rediscovering a PID.
- */
+/** Compatibility wrapper for existing callers while typed results propagate. */
+export function stopBackendChild(child: KillableChild | null | undefined): boolean {
+  return requestBackendGracefulStop(child).kind === STOP_EXITED
+}
+
+/** Compatibility wrapper for existing callers while typed results propagate. */
+export function forceStopBackendChild(
+  child: KillableChild | null | undefined,
+  platform = process.platform
+): boolean {
+  return requestBackendForceStop(child, platform).kind === STOP_EXITED
+}
+
+function waitForExit(
+  child: KillableChild | null | undefined,
+  timeoutMs: number
+): Promise<BackendStopResult> {
+  if (!child || typeof child.once !== 'function') {
+    return Promise.resolve({ kind: STOP_NO_AUTHORITY, ...snapshot(child) })
+  }
+  if (!isLiveProcessRoot(child)) {
+    return Promise.resolve({ kind: STOP_ALREADY_EXITED, ...snapshot(child) })
+  }
+
+  return new Promise(resolve => {
+    const onExit = (code: number | null, signal: string | null) => {
+      clearTimeout(timer)
+      child.exitCode = code
+      child.signalCode = signal
+      resolve({ kind: STOP_EXITED, ...snapshot(child) })
+    }
+    const timer = setTimeout(() => {
+      child.removeListener?.('exit', onExit)
+      resolve({ kind: STOP_TIMED_OUT, ...snapshot(child) })
+    }, Math.max(0, Math.min(Math.trunc(timeoutMs), 120_000)))
+    child.once?.('exit', onExit)
+  })
+}
+
+/** Graceful -> bounded wait -> force -> terminal confirmation. */
+export async function stopBackendChildAndWait(
+  child: KillableChild | null | undefined,
+  options: { gracefulTimeoutMs?: number; forceTimeoutMs?: number; platform?: NodeJS.Platform } = {}
+): Promise<BackendStopResult> {
+  const graceful = requestBackendGracefulStop(child)
+  if (graceful.kind === STOP_ALREADY_EXITED || graceful.kind === STOP_NO_AUTHORITY) {
+    return graceful
+  }
+  if (graceful.kind === STOP_PERMISSION_DENIED) {
+    return graceful
+  }
+
+  const gracefulExit = await waitForExit(child, options.gracefulTimeoutMs ?? 5_000)
+  if (gracefulExit.kind !== STOP_TIMED_OUT) {
+    return gracefulExit
+  }
+
+  const forced = requestBackendForceStop(child, options.platform ?? process.platform)
+  if (forced.kind !== STOP_EXITED) {
+    return forced
+  }
+  return waitForExit(child, options.forceTimeoutMs ?? 2_000)
+}
+
 export async function stopBackendTreesForUpdate(
   primary: KillableChild | null | undefined,
   deps: StopBackendTreesForUpdateDeps
-): Promise<void> {
-  stopBackendChild(primary)
+): Promise<BackendStopResult> {
+  const primaryResult = requestBackendGracefulStop(primary)
   await deps.stopAllPoolBackends()
+  return primaryResult
 }
