@@ -185,22 +185,42 @@ export interface RegistryLocalRoute {
 
 export interface ResolvedConnectionDescriptor {
   baseUrl?: string
+  /** Present on registry-qualified routes. Presence is authoritative even
+   * when the value is invalid: only descriptors with no such property may
+   * use legacy endpoint inference. */
+  connectionId?: null | string
   mode?: 'local' | 'remote'
   remoteHost?: string
   remoteKind?: 'cloud' | 'ssh' | 'url'
 }
 
+function soleConnectionId(matches: RegistryConnection[]): null | string {
+  return matches.length === 1 ? matches[0].id : null
+}
+
 /**
  * Recover registry identity for a descriptor resolved through the legacy v1
- * profile path. Registry-scoped routes already carry `connectionId`; this
- * bridge keeps migrated per-profile remotes truthful until v1 is retired.
+ * profile path. Registry-scoped routes already carry `connectionId`; that
+ * exact identity is authoritative and may never be replaced by endpoint
+ * inference. Only genuinely unqualified legacy descriptors infer, and an
+ * ambiguous endpoint fails closed rather than selecting the first match.
  */
 export function resolvedConnectionId(
   registry: ConnectionRegistry,
   descriptor: ResolvedConnectionDescriptor
 ): null | string {
+  if (Object.prototype.hasOwnProperty.call(descriptor, 'connectionId')) {
+    const connectionId = descriptor.connectionId
+
+    if (typeof connectionId !== 'string' || !connectionId) {
+      return null
+    }
+
+    return registry.connections.some(connection => connection.id === connectionId) ? connectionId : null
+  }
+
   if (descriptor.mode === 'local') {
-    return registry.connections.find(connection => connection.kind === 'local')?.id ?? null
+    return soleConnectionId(registry.connections.filter(connection => connection.kind === 'local'))
   }
 
   if (descriptor.mode !== 'remote') {
@@ -216,8 +236,8 @@ export function resolvedConnectionId(
       return null
     }
 
-    return (
-      registry.connections.find(connection => {
+    return soleConnectionId(
+      registry.connections.filter(connection => {
         if (connection.kind !== 'ssh') {
           return false
         }
@@ -229,7 +249,7 @@ export function resolvedConnectionId(
         const target = connection.user ? `${String(connection.user).trim().toLowerCase()}@${host}` : host
 
         return target === remoteHost
-      })?.id ?? null
+      })
     )
   }
 
@@ -241,8 +261,8 @@ export function resolvedConnectionId(
     return null
   }
 
-  return (
-    registry.connections.find(connection => {
+  return soleConnectionId(
+    registry.connections.filter(connection => {
       if (connection.kind !== 'cloud' && connection.kind !== 'remote') {
         return false
       }
@@ -252,7 +272,7 @@ export function resolvedConnectionId(
       } catch {
         return false
       }
-    })?.id ?? null
+    })
   )
 }
 
