@@ -1633,9 +1633,10 @@ def _default_session_cwd() -> str:
     Mirrors the launch-config-aware tail of :func:`_completion_cwd` so freshly
     created AND resumed sessions land in the configured ``terminal.cwd`` rather
     than ``os.getcwd()`` when the in-memory gateway's process env has no bridged
-    ``TERMINAL_CWD``.
+    ``TERMINAL_CWD``. Uses :func:`_safe_cwd` so a stale / deleted CWD falls
+    through to ``HERMES_HOME`` instead of crashing the dispatch loop.
     """
-    return _launch_configured_cwd() or os.getenv("TERMINAL_CWD") or os.getcwd()
+    return _launch_configured_cwd() or os.getenv("TERMINAL_CWD") or _safe_cwd()
 
 
 def write_json(obj: dict) -> bool:
@@ -2573,6 +2574,30 @@ def _normalize_completion_path(path_part: str) -> str:
     return expanded
 
 
+def _safe_cwd() -> str:
+    """Return ``os.getcwd()``, or ``HERMES_HOME`` when the CWD is unusable.
+
+    A long-running gateway/dashboard process can outlive the directory it was
+    started in: ``hermes profile remove`` wipes a profile the launcher had
+    ``cd``-ed into, a deploy rotates a mount, or the CWD's permissions are
+    revoked. ``os.getcwd()`` then raises ``OSError`` (``FileNotFoundError`` /
+    ``PermissionError``) instead of returning a path — and because CPython's
+    ``posixpath.abspath`` consults the CWD unconditionally, ``abspath`` of even
+    an absolute path raises the same way. Any dispatch-path call site that
+    relied on either crashed the RPC with an unguarded exception (surfaced as
+    JSON-RPC -32603 ``internal error``; ``session.create`` was the visible
+    casualty).
+
+    ``_hermes_home`` — the resolved launch profile's home, set at import — is
+    the one directory this process is guaranteed to outlive, so it is the
+    fallback.
+    """
+    try:
+        return os.getcwd()
+    except OSError:
+        return str(_hermes_home)
+
+
 def _completion_cwd(params: dict | None = None) -> str:
     params = params or {}
     raw = (
@@ -2587,7 +2612,7 @@ def _completion_cwd(params: dict | None = None) -> str:
         # configured terminal.cwd wins over a stale process env / launch dir.
         or _launch_configured_cwd()
         or os.environ.get("TERMINAL_CWD")
-        or os.getcwd()
+        or _safe_cwd()
     )
     try:
         resolved = os.path.abspath(os.path.expanduser(str(raw)))
@@ -2595,7 +2620,7 @@ def _completion_cwd(params: dict | None = None) -> str:
             return resolved
     except Exception:
         pass
-    return os.getcwd()
+    return _safe_cwd()
 
 
 def _terminal_task_cwd(session: dict | None) -> str:
