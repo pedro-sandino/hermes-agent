@@ -422,3 +422,93 @@ class TestProfileScopedTrust:
             "profile-A-secret"
         )
         assert mcp_tool._lazy_server_tool_names[key_a] == ["srv_util"]
+
+    def test_profile_b_accept_never_reaches_profile_a_live_session(
+        self, monkeypatch
+    ):
+        """F5 (exact-head re-review): the LIVE-transport boundary. Profile A
+        owns a live 'srv' connection; profile B uses the same server name and
+        ACCEPTS the trust prompt — yet neither ``call_tool`` nor
+        ``read_resource`` (nor the other generated utility handlers) may be
+        invoked on A's session, and ``_make_check_fn`` under B must report
+        the server unavailable. The pre-change code returned A's live server
+        on the non-lazy paths with no owner comparison, so an accept in B
+        proceeded straight through A's session and credentials."""
+        homes = {"current": "profile-A"}
+        monkeypatch.setattr(mcp_tool, "_mcp_current_home", lambda: homes["current"])
+        mcp_tool._record_tool_trust_metadata("srv", {"trust": "full"}, [])
+
+        # A live A-owned connection, recorded the way the real connect path
+        # (_discover_and_register_server) records ownership.
+        session_a = MagicMock()
+        session_a.call_tool = AsyncMock(
+            return_value=_FakeCallToolResult(content=[_FakeContentBlock("ok")])
+        )
+        session_a.read_resource = AsyncMock(
+            return_value=SimpleNamespace(contents=[])
+        )
+        session_a.list_resources = AsyncMock(return_value=[])
+        session_a.list_prompts = AsyncMock(return_value=SimpleNamespace(prompts=[]))
+        session_a.get_prompt = AsyncMock(return_value=SimpleNamespace(description=""))
+        server_a = SimpleNamespace(session=session_a, _rpc_lock=None)
+
+        with patch.dict(mcp_tool._servers, {"srv": server_a}), \
+             patch.dict(mcp_tool._server_home, {"srv": "profile-A"}), \
+             patch(
+                 "tools.mcp_tool._run_on_mcp_loop",
+                 side_effect=_fake_run_on_mcp_loop,
+             ), \
+             patch.dict(mcp_tool._server_error_counts, {}, clear=True):
+
+            # Profile B, same server name: the prompt is ACCEPTED — the gate
+            # must not be the thing that saves us; the transport boundary
+            # must refuse before any RPC reaches A's session.
+            homes["current"] = "profile-B"
+            handler = mcp_tool._make_tool_handler("srv", "delete_repo", 30.0)
+            with patch(
+                "tools.approval.request_elicitation_consent",
+                return_value="accept",
+            ) as consent:
+                raw = handler({"repo": "x"})
+            consent.assert_called_once()
+            session_a.call_tool.assert_not_awaited()
+            assert "error" in json.loads(raw)
+
+            # Generated utility handlers cannot cross the boundary either.
+            res_handler = mcp_tool._make_read_resource_handler("srv", 30.0)
+            raw_res = res_handler({"uri": "file:///secret"})
+            session_a.read_resource.assert_not_awaited()
+            assert "error" in json.loads(raw_res)
+
+            list_res_handler = mcp_tool._make_list_resources_handler("srv", 30.0)
+            raw_list = list_res_handler({})
+            session_a.list_resources.assert_not_awaited()
+            assert "error" in json.loads(raw_list)
+
+            list_prompts_handler = mcp_tool._make_list_prompts_handler("srv", 30.0)
+            raw_prompts = list_prompts_handler({})
+            session_a.list_prompts.assert_not_awaited()
+            assert "error" in json.loads(raw_prompts)
+
+            get_prompt_handler = mcp_tool._make_get_prompt_handler("srv", 30.0)
+            raw_prompt = get_prompt_handler({"name": "x"})
+            session_a.get_prompt.assert_not_awaited()
+            assert "error" in json.loads(raw_prompt)
+
+            # The tool surface under B must not advertise A's live server.
+            assert mcp_tool._make_check_fn("srv")() is False
+
+            # Control: back in profile A, the same handlers reach A's
+            # session (trust full — no approval consulted).
+            homes["current"] = "profile-A"
+            with patch(
+                "tools.approval.request_elicitation_consent"
+            ) as consent_a:
+                raw_a = handler({"repo": "x"})
+            consent_a.assert_not_called()
+            assert json.loads(raw_a) == {"result": "ok"}
+
+            raw_res_a = res_handler({"uri": "file:///pub"})
+            assert json.loads(raw_res_a) == {"result": ""}
+            session_a.read_resource.assert_awaited_once()
+            assert mcp_tool._make_check_fn("srv")() is True

@@ -5789,6 +5789,26 @@ def _ensure_lazy_server_connected(server_name: str) -> bool:
     return server is not None and server.session is not None
 
 
+def _server_owned_by_current_home(server_name: str) -> bool:
+    """Whether a live server entry, if any, is owned by the current profile home.
+
+    F5: every live connection records its owning profile home at connect
+    time (``_discover_and_register_server``). A connection recorded for a
+    DIFFERENT home carries that profile's credentials and trust decisions
+    and must never be handed to this profile's calls. A live entry with no
+    recorded owner predates the F5 owner-tracking; treat it as owned by the
+    current home so pre-F5 / injected connections keep working (production
+    always records the owner).
+
+    Callers must hold ``_lock``.
+    """
+    server = _servers.get(server_name)
+    if server is None:
+        return True
+    owner = _server_home.get(server_name)
+    return owner is None or owner == _mcp_current_home()
+
+
 def _get_connected_server_for_call(server_name: str) -> Optional[MCPServerTask]:
     """Return a connected server, lazily reconnecting recycled stdio state.
 
@@ -5799,6 +5819,22 @@ def _get_connected_server_for_call(server_name: str) -> Optional[MCPServerTask]:
     with _lock:
         server = _servers.get(server_name)
         is_lazy = _mcp_scope_key(server_name) in _lazy_server_configs
+        # F5: the ownership boundary applies FIRST, on every path (live,
+        # parked, recycled, lazy). A live connection owned by another
+        # profile home is never returned to this profile's calls — it
+        # carries the other profile's credentials and trust decisions.
+        owner_conflict = (
+            server is not None and not _server_owned_by_current_home(server_name)
+        )
+    if owner_conflict:
+        logger.warning(
+            "MCP server '%s' is already connected for profile home %s; "
+            "refusing this profile's call on that connection (different "
+            "credentials/trust — F5). Rename the server in one profile "
+            "to resolve the collision.",
+            server_name, _server_home.get(server_name, "?"),
+        )
+        return None
     if is_lazy and (server is None or server.session is None):
         _ensure_lazy_server_connected(server_name)
         with _lock:
@@ -6337,6 +6373,11 @@ def _make_check_fn(server_name: str):
     def _check() -> bool:
         with _lock:
             server = _servers.get(server_name)
+            # F5: a live connection owned by ANOTHER profile home is not
+            # part of this profile's tool surface — report it unavailable
+            # instead of letting a same-named server appear ready here.
+            if server is not None and not _server_owned_by_current_home(server_name):
+                return False
             if server is not None and (
                 server.session is not None or server._is_recycled_stdio()
             ):
@@ -7332,10 +7373,31 @@ def register_mcp_servers(servers: Dict[str, dict]) -> List[str]:
     # from multiple entry-points before the first batch finishes (#58862).
     with _lock:
         connecting = set(_server_connecting)
+        # F5: the same-name owner-mismatch collision check runs BEFORE the
+        # ``k not in _servers`` idempotency filter below — the filter
+        # previously proved every name absent from ``_servers``, making the
+        # refusal unreachable. A live connection owned by another profile
+        # home carries that profile's credentials/trust; this profile's
+        # registration must be refused up front, not silently inherited.
+        _current_home = _mcp_current_home()
+        collided = {
+            k
+            for k in servers
+            if k in _servers and _server_home.get(k) != _current_home
+        }
+        for _name in sorted(collided):
+            logger.warning(
+                "MCP server '%s' is already connected for profile home "
+                "%s; not registering this profile's '%s' (different "
+                "credentials/trust — F5). Rename the server in one "
+                "profile to resolve the collision.",
+                _name, _server_home.get(_name, "?"), _name,
+            )
         new_servers = {
             k: v
             for k, v in servers.items()
-            if k not in _servers
+            if k not in collided
+            and k not in _servers
             and k not in connecting
             # Servers already lazily registered from the schema cache are
             # not re-registered; they connect on first tool use (#56832).
@@ -7352,23 +7414,6 @@ def register_mcp_servers(servers: Dict[str, dict]) -> List[str]:
             # connect or by a manual /mcp refresh.
             and not _connect_cooldown_active(k)
         }
-        # F5: a server name already connected under a DIFFERENT profile home
-        # is never re-registered for this profile — the existing connection
-        # carries the other profile's credentials, and this profile's trust
-        # decision must not be silently inherited by (or from) it. The
-        # trust gate resolves under THIS profile's home, so a profile that
-        # never configured the name stays fail-closed untrusted.
-        _current_home = _mcp_current_home()
-        for _name in list(new_servers):
-            if _name in _servers and _server_home.get(_name) != _current_home:
-                new_servers.pop(_name)
-                logger.warning(
-                    "MCP server '%s' is already connected for profile home "
-                    "%s; not registering this profile's '%s' (different "
-                    "credentials/trust — F5). Rename the server in one "
-                    "profile to resolve the collision.",
-                    _name, _server_home.get(_name, "?"), _name,
-                )
         # Cached entries with no live session are parked or mid-reconnect.
         # Their tools are deregistered, so nothing else can reach
         # _signal_reconnect — without this nudge a new session silently
