@@ -72,6 +72,16 @@ STALL_GUARD_REPEATABLE_TOOLS = frozenset(
     }
 )
 
+# Tools whose repeat-result envelope explicitly certifies that previously
+# returned content is unchanged and intentionally omitted. Keep this narrow:
+# arbitrary tools may use similarly named fields with different semantics.
+STALL_GUARD_UNCHANGED_RESULT_TOOLS = frozenset(
+    {
+        "read_file",
+        "skill_view",
+    }
+)
+
 # Poller naming conventions (e.g. ``<vendor>_get_result``) used by generated /
 # MCP tool surfaces. Matched as suffixes so vendor-prefixed pollers are exempt
 # without enumerating every vendor.
@@ -268,6 +278,29 @@ def canonical_tool_args(args: Mapping[str, Any]) -> str:
     )
 
 
+def _stall_guard_signature(
+    tool_name: str, args: Mapping[str, Any] | None
+) -> ToolCallSignature:
+    """Return the call identity used by the observational stall guard.
+
+    Some tools declare a desired end state while also accepting arguments that
+    only select how to apply it. For ``todo``, ``merge`` is such an argument:
+    alternating it while re-asserting the same list is still the same stalled
+    action. Normalize that one observed jitter pattern without weakening the
+    stricter signatures used by failure and no-progress guardrails.
+
+    Todo item order remains significant because it defines priority. All other
+    tools and argument differences retain their exact canonical identity.
+    """
+    coerced = _coerce_args(args)
+    if tool_name != "todo" or not isinstance(coerced.get("todos"), list):
+        return ToolCallSignature.from_call(tool_name, coerced)
+
+    normalized = dict(coerced)
+    normalized.pop("merge", None)
+    return ToolCallSignature.from_call(tool_name, normalized)
+
+
 def classify_tool_failure(tool_name: str, result: str | None) -> tuple[bool, str]:
     """Safety-fallback classifier used only when callers don't pass ``failed``.
 
@@ -322,6 +355,7 @@ class ToolCallGuardrailController:
         # varied polling are never flagged. Per-turn, like everything else here.
         self._identical_streak_sig: ToolCallSignature | None = None
         self._identical_streak_result_hash: str = ""
+        self._identical_streak_anchor_result_hash: str = ""
         self._identical_streak_count: int = 0
         # Per-turn runaway-loop cap counters. Reset every turn (this method
         # runs at the start of each run_conversation), so the caps bound a
@@ -493,33 +527,39 @@ class ToolCallGuardrailController:
     ) -> str | None:
         """Track consecutive identical calls; return a loop-breaker notice or None.
 
-        Fires the compact notice when the SAME tool is called with identical
-        canonical arguments AND returns an identical result for the
+        Fires the compact notice when the SAME tool is called with equivalent
+        canonical arguments AND returns the same underlying result for the
         ``STALL_GUARD_IDENTICAL_CALL_THRESHOLD``-th (and every subsequent)
         consecutive time within the turn. Purely observational — never blocks
         the call. Allowlisted pollers (``is_stall_guard_repeatable``) are
-        exempt, and any intervening different call or changed result resets
-        the streak. Callers append the returned notice to the tool RESULT at
-        construction time, which is cache-safe: tool results are append-only
-        and never mutate already-sent context.
+        exempt. A changed result resets the streak unless the tool explicitly
+        marks it as an unchanged dedup envelope. Callers append the returned
+        notice to the tool RESULT at construction time, which is cache-safe:
+        tool results are append-only and never mutate already-sent context.
         """
         if is_stall_guard_repeatable(tool_name):
             # Don't let a poller streak carry over into the next tool either.
             self._identical_streak_sig = None
+            self._identical_streak_result_hash = ""
+            self._identical_streak_anchor_result_hash = ""
             self._identical_streak_count = 0
             return None
 
-        signature = ToolCallSignature.from_call(tool_name, _coerce_args(args))
+        signature = _stall_guard_signature(tool_name, args)
         result_hash = _result_hash(result)
-        if (
-            self._identical_streak_sig == signature
-            and self._identical_streak_result_hash == result_hash
+        explicit_unchanged = _is_explicit_unchanged_result(tool_name, result)
+        same_signature = self._identical_streak_sig == signature
+        if same_signature and (
+            self._identical_streak_result_hash == result_hash
+            or self._identical_streak_anchor_result_hash == result_hash
+            or explicit_unchanged
         ):
             self._identical_streak_count += 1
         else:
             self._identical_streak_sig = signature
-            self._identical_streak_result_hash = result_hash
+            self._identical_streak_anchor_result_hash = result_hash
             self._identical_streak_count = 1
+        self._identical_streak_result_hash = result_hash
 
         count = self._identical_streak_count
         if count < STALL_GUARD_IDENTICAL_CALL_THRESHOLD:
@@ -527,7 +567,7 @@ class ToolCallGuardrailController:
         ordinal = f"{count}{'th' if 11 <= count % 100 <= 13 else {1: 'st', 2: 'nd', 3: 'rd'}.get(count % 10, 'th')}"
         return (
             f"[hermes note: this is the {ordinal} consecutive identical call to "
-            f"{tool_name} with identical arguments returning the same result. "
+            f"{tool_name} with equivalent arguments returning the same underlying result. "
             "Do not repeat it — change arguments, use a different tool, or "
             "proceed with what you have.]"
         )
@@ -663,6 +703,19 @@ def _result_hash(result: str | None) -> str:
     else:
         canonical = result or ""
     return _sha256(canonical)
+
+
+def _is_explicit_unchanged_result(tool_name: str, result: str | None) -> bool:
+    """Whether a known tool certifies that its underlying content is unchanged."""
+    if tool_name not in STALL_GUARD_UNCHANGED_RESULT_TOOLS or not isinstance(result, str):
+        return False
+    parsed = safe_json_loads(result)
+    return bool(
+        isinstance(parsed, dict)
+        and parsed.get("status") == "unchanged"
+        and parsed.get("dedup") is True
+        and parsed.get("content_returned") is False
+    )
 
 
 def _as_bool(value: Any, default: bool) -> bool:
