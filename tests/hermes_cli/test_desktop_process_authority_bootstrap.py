@@ -16,14 +16,19 @@ BOOTSTRAP = (
     / "sitecustomize.py"
 )
 AUTHORITY_ENV = "HERMES_DESKTOP_PROCESS_AUTHORITY"
+DESCENDANT_GUARD_ENV = "_HERMES_DESKTOP_POSIX_DESCENDANT_GUARD"
 
 
 def run_bootstrap(monkeypatch, mode: str | None):
+    monkeypatch.delenv(DESCENDANT_GUARD_ENV, raising=False)
     if mode is None:
         monkeypatch.delenv(AUTHORITY_ENV, raising=False)
     else:
         monkeypatch.setenv(AUTHORITY_ENV, mode)
-    return runpy.run_path(str(BOOTSTRAP), run_name="desktop_authority_sitecustomize_test")
+    return runpy.run_path(
+        str(BOOTSTRAP),
+        run_name="desktop_authority_sitecustomize_test",
+    )
 
 
 def test_unmarked_interpreter_is_untouched(monkeypatch):
@@ -61,16 +66,22 @@ def test_bootstrap_does_not_mutate_mode(monkeypatch):
     run_bootstrap(monkeypatch, None)
     assert os.environ.get(AUTHORITY_ENV) is None
 
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX bootstrap topology")
-def test_scoped_main_shim_arms_authority_before_real_package_init(monkeypatch, tmp_path):
+def test_scoped_main_shim_arms_authority_before_real_package_init(
+    monkeypatch,
+    tmp_path,
+):
     import json
     import shutil
     import subprocess
 
     project_root = Path(__file__).resolve().parents[2]
     bootstrap_root = project_root / "hermes_cli" / "desktop_bootstrap"
-    real_package = tmp_path / "hermes_cli"
-    real_package.mkdir()
+    real_package = tmp_path / "real" / "hermes_cli"
+    real_package.mkdir(parents=True)
+    isolated_cwd = tmp_path / "cwd"
+    isolated_cwd.mkdir()
     marker = tmp_path / "real-init-pids.txt"
     (real_package / "__init__.py").write_text(
         "import os\n"
@@ -83,10 +94,14 @@ def test_scoped_main_shim_arms_authority_before_real_package_init(monkeypatch, t
         "print(json.dumps({'backend': os.getpid(), 'pgid': os.getpgrp()}), flush=True)\n",
         encoding="utf-8",
     )
-    shutil.copy2(
-        project_root / "hermes_cli" / "posix_process_authority.py",
-        real_package / "posix_process_authority.py",
-    )
+    for name in (
+        "posix_process_authority.py",
+        "_posix_process_authority_state.py",
+        "_posix_process_transfer.py",
+        "_posix_process_guard.py",
+        "_subprocess_compat.py",
+    ):
+        shutil.copy2(project_root / "hermes_cli" / name, real_package / name)
 
     env = os.environ.copy()
     env.update(
@@ -96,11 +111,14 @@ def test_scoped_main_shim_arms_authority_before_real_package_init(monkeypatch, t
             "HERMES_DESKTOP_PARENT_PID": str(os.getpid()),
             "HERMES_DESKTOP_PARENT_STARTED_AT_MS": "1700000000000",
             "BOOTSTRAP_INIT_MARKER": str(marker),
-            "PYTHONPATH": os.pathsep.join([str(bootstrap_root), str(tmp_path)]),
+            "PYTHONPATH": os.pathsep.join(
+                [bootstrap_root.as_posix(), real_package.parent.as_posix()]
+            ),
         }
     )
     proc = subprocess.Popen(
         [sys.executable, "-m", "hermes_cli.main"],
+        cwd=isolated_cwd,
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -111,7 +129,10 @@ def test_scoped_main_shim_arms_authority_before_real_package_init(monkeypatch, t
     assert proc.returncode == 0, stderr
     payload = json.loads(stdout.strip())
     assert payload["backend"] != proc.pid
-    initialized_pids = [int(value) for value in marker.read_text(encoding="utf-8").splitlines()]
+    initialized_pids = [
+        int(value)
+        for value in marker.read_text(encoding="utf-8").splitlines()
+    ]
     assert initialized_pids == [payload["backend"]], (
         "the retained supervisor must not import the real Hermes package"
     )

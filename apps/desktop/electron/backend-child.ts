@@ -7,6 +7,7 @@
  * scope: a Windows Job Object or a POSIX session supervisor.
  */
 
+export const STOP_REQUESTED = 'StopRequested' as const
 export const STOP_EXITED = 'Exited' as const
 export const STOP_ALREADY_EXITED = 'AlreadyExited' as const
 export const STOP_NO_AUTHORITY = 'NoAuthority' as const
@@ -14,6 +15,7 @@ export const STOP_PERMISSION_DENIED = 'PermissionDenied' as const
 export const STOP_TIMED_OUT = 'TimedOut' as const
 
 export type BackendStopKind =
+  | typeof STOP_REQUESTED
   | typeof STOP_EXITED
   | typeof STOP_ALREADY_EXITED
   | typeof STOP_NO_AUTHORITY
@@ -26,6 +28,16 @@ export interface BackendStopResult {
   readonly exitCode?: number | null
   readonly signalCode?: string | null
   readonly detail?: string
+}
+
+export class BackendStopError extends Error {
+  readonly result: BackendStopResult
+
+  constructor(operation: string, result: BackendStopResult) {
+    super(`${operation} failed with ${result.kind}${result.detail ? `: ${result.detail}` : ''}`)
+    this.name = 'BackendStopError'
+    this.result = result
+  }
 }
 
 export interface BackendProcessRoot {
@@ -71,11 +83,17 @@ function signalRetainedChild(
   child: KillableChild | null | undefined,
   signal: NodeJS.Signals
 ): BackendStopResult {
-  if (!child || typeof child.kill !== 'function') {
+  if (!child) {
+    return { kind: STOP_ALREADY_EXITED }
+  }
+  if (typeof child.kill !== 'function') {
     return { kind: STOP_NO_AUTHORITY, ...snapshot(child) }
   }
-  if (!isLiveProcessRoot(child) || child.killed) {
+  if (child.exitCode != null || child.signalCode != null) {
     return { kind: STOP_ALREADY_EXITED, ...snapshot(child) }
+  }
+  if (!isLiveProcessRoot(child)) {
+    return { kind: STOP_NO_AUTHORITY, ...snapshot(child) }
   }
 
   try {
@@ -86,7 +104,13 @@ function signalRetainedChild(
         ...snapshot(child)
       }
     }
-    return { kind: STOP_EXITED, detail: `signalled retained owner with ${signal}`, ...snapshot(child) }
+    // Signal submission is not exit observation. The retained owner remains
+    // live until its exit event or populated exit fields prove otherwise.
+    return {
+      kind: STOP_REQUESTED,
+      detail: `submitted ${signal} to retained owner`,
+      ...snapshot(child)
+    }
   } catch (error) {
     return {
       kind: STOP_PERMISSION_DENIED,
@@ -94,6 +118,15 @@ function signalRetainedChild(
       ...snapshot(child)
     }
   }
+}
+
+function requireStopSubmission(operation: string, result: BackendStopResult): BackendStopResult {
+  if (result.kind === STOP_NO_AUTHORITY || result.kind === STOP_PERMISSION_DENIED) {
+    // Existing lifecycle call sites may ignore a compatibility return value,
+    // but they can no longer silently discard a hard authority failure.
+    throw new BackendStopError(operation, result)
+  }
+  return result
 }
 
 /** Graceful stop through the retained owner only. */
@@ -116,24 +149,29 @@ export function requestBackendForceStop(
   return signalRetainedChild(child, signal)
 }
 
-/** Compatibility wrapper for existing callers while typed results propagate. */
-export function stopBackendChild(child: KillableChild | null | undefined): boolean {
-  return requestBackendGracefulStop(child).kind === STOP_EXITED
+/** Compatibility entry point that preserves typed outcomes and fails loudly. */
+export function stopBackendChild(
+  child: KillableChild | null | undefined
+): BackendStopResult {
+  return requireStopSubmission('graceful backend stop', requestBackendGracefulStop(child))
 }
 
-/** Compatibility wrapper for existing callers while typed results propagate. */
+/** Compatibility entry point that preserves typed outcomes and fails loudly. */
 export function forceStopBackendChild(
   child: KillableChild | null | undefined,
   platform = process.platform
-): boolean {
-  return requestBackendForceStop(child, platform).kind === STOP_EXITED
+): BackendStopResult {
+  return requireStopSubmission('forced backend stop', requestBackendForceStop(child, platform))
 }
 
 function waitForExit(
   child: KillableChild | null | undefined,
   timeoutMs: number
 ): Promise<BackendStopResult> {
-  if (!child || typeof child.once !== 'function') {
+  if (!child) {
+    return Promise.resolve({ kind: STOP_ALREADY_EXITED })
+  }
+  if (typeof child.once !== 'function') {
     return Promise.resolve({ kind: STOP_NO_AUTHORITY, ...snapshot(child) })
   }
   if (!isLiveProcessRoot(child)) {
@@ -161,10 +199,7 @@ export async function stopBackendChildAndWait(
   options: { gracefulTimeoutMs?: number; forceTimeoutMs?: number; platform?: NodeJS.Platform } = {}
 ): Promise<BackendStopResult> {
   const graceful = requestBackendGracefulStop(child)
-  if (graceful.kind === STOP_ALREADY_EXITED || graceful.kind === STOP_NO_AUTHORITY) {
-    return graceful
-  }
-  if (graceful.kind === STOP_PERMISSION_DENIED) {
+  if (graceful.kind !== STOP_REQUESTED) {
     return graceful
   }
 
@@ -174,7 +209,7 @@ export async function stopBackendChildAndWait(
   }
 
   const forced = requestBackendForceStop(child, options.platform ?? process.platform)
-  if (forced.kind !== STOP_EXITED) {
+  if (forced.kind !== STOP_REQUESTED) {
     return forced
   }
   return waitForExit(child, options.forceTimeoutMs ?? 2_000)
@@ -184,7 +219,7 @@ export async function stopBackendTreesForUpdate(
   primary: KillableChild | null | undefined,
   deps: StopBackendTreesForUpdateDeps
 ): Promise<BackendStopResult> {
-  const primaryResult = requestBackendGracefulStop(primary)
+  const primaryResult = stopBackendChild(primary)
   await deps.stopAllPoolBackends()
   return primaryResult
 }
