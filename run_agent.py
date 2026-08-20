@@ -680,6 +680,32 @@ class AIAgent:
                 "Session DB creation failed (will retry next turn): %s", e
             )
 
+    def record_gateway_session_peer(self, *, origin: Optional[dict] = None) -> None:
+        """Persist this agent's gateway routing identity.
+
+        Gateway callers use this public contract instead of reaching into the
+        agent's private session-database lifecycle. A missing database or
+        routing key is a hard failure because an unroutable child session must
+        not be created silently.
+        """
+        self._ensure_db_session()
+        if self._session_db is None:
+            raise RuntimeError("Session DB unavailable for gateway peer recording")
+        if not self._gateway_session_key:
+            raise RuntimeError("Gateway session key missing for peer recording")
+
+        self._session_db.record_gateway_session_peer(
+            self.session_id,
+            source=_session_source_for_agent(self.platform),
+            user_id=self._user_id,
+            session_key=self._gateway_session_key,
+            chat_id=self._chat_id,
+            chat_type=self._chat_type,
+            thread_id=self._thread_id,
+            display_name=self._chat_name,
+            origin_json=json.dumps(origin) if origin is not None else None,
+        )
+
     def _transition_context_engine_session(
         self,
         *,
