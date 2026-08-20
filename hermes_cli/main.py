@@ -5730,13 +5730,22 @@ def _print_version_info(*, check_updates: bool = True) -> None:
 
     # Show update status (synchronous — acceptable since user asked for version info)
     try:
-        from hermes_cli.banner import UPDATE_AVAILABLE_NO_COUNT, check_for_updates
+        from hermes_cli.banner import (
+            UPDATE_AVAILABLE_NO_COUNT,
+            UPDATE_DIVERGED,
+            check_for_updates,
+        )
         from hermes_cli.config import recommended_update_command
 
         behind = check_for_updates()
         if behind == UPDATE_AVAILABLE_NO_COUNT:
             print(
                 f"Update available — run '{recommended_update_command()}'"
+            )
+        elif behind == UPDATE_DIVERGED:
+            print(
+                "Branch diverged from origin/main — not a fast-forward; "
+                f"review before running '{recommended_update_command()}'"
             )
         elif behind and behind > 0:
             commits_word = "commit" if behind == 1 else "commits"

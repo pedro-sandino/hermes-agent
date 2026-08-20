@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import { en } from '@/i18n/en'
 
-import { resolveVersionStatus } from './version-status'
+import { resolveVersionStatus, UPDATE_DIVERGED } from './version-status'
 
 const copy = en.shell.statusbar
 
@@ -28,6 +28,27 @@ describe('resolveVersionStatus', () => {
     expect(status.label).toBe('v0.4.2 (+12)')
     expect(status.hasUpdate).toBe(true)
     expect(status.tooltip).toContain('12 commits behind main')
+  })
+
+  it('treats backend UPDATE_DIVERGED (-2) as update without a tip count', () => {
+    const status = backend({ behind: UPDATE_DIVERGED, version: '0.4.2' })
+
+    expect(status.hasUpdate).toBe(true)
+    expect(status.label).toContain('diverged')
+    expect(status.label).not.toContain('+-2')
+    expect(status.tooltip).toMatch(/diverged/i)
+  })
+
+  // The sentinel is exported from this module so the consumer surfaces
+  // (updates-overlay, about-settings, updates store) import it instead of
+  // re-hardcoding -2 in their own divergence checks. If the sentinel ever
+  // changes, the copy is defined once.
+  it('exports UPDATE_DIVERGED so consumer surfaces never re-hardcode the sentinel', () => {
+    expect(UPDATE_DIVERGED).toBe(-2)
+
+    const backendStatus = backend({ behind: UPDATE_DIVERGED, version: '0.4.2' })
+    expect(backendStatus.hasUpdate).toBe(true)
+    expect(backendStatus.label).toContain('diverged')
   })
 
   // FAIL-BEFORE (#84591 class): a shallow install reports behind:null +

@@ -17,6 +17,7 @@ import type {
 import { checkHermesUpdate, getActionStatus, updateHermes } from '@/hermes'
 import { translateNow } from '@/i18n'
 import { persistString, storedString } from '@/lib/storage'
+import { UPDATE_DIVERGED } from '@/lib/version-status'
 import { dismissNotification, notify } from '@/store/notifications'
 import { $connection } from '@/store/session'
 import type { BackendUpdateCheckResponse } from '@/types/hermes'
@@ -213,7 +214,10 @@ export function maybeNotifyUpdateAvailable(status: DesktopUpdateStatus | null) {
 
   // behind === null means "update available, exact count unknown" (shallow
   // clone). That still deserves the toast — just with count-free copy.
-  if ((behind ?? 0) <= 0 && !status.updateAvailable) {
+  // behind === UPDATE_DIVERGED is still an update signal, not a count: it is
+  // <= 0 (so the first term would reject it) and is re-admitted by the
+  // inequality below on purpose.
+  if ((behind ?? 0) <= 0 && behind !== UPDATE_DIVERGED && !status.updateAvailable) {
     return
   }
 
@@ -274,7 +278,7 @@ export function requestActiveUpdate(): void {
   const target: UpdateTarget = isRemoteMode() ? 'backend' : 'client'
   const status = target === 'backend' ? $backendUpdateStatus.get() : $updateStatus.get()
 
-  if ((status?.behind ?? 0) > 0 || status?.updateAvailable) {
+  if ((status?.behind ?? 0) > 0 || status?.behind === UPDATE_DIVERGED || status?.updateAvailable) {
     startActiveUpdate()
 
     return
@@ -322,7 +326,7 @@ function mapBackendCheck(res: BackendUpdateCheckResponse): DesktopUpdateStatus {
     supported: res.can_apply,
     message: res.message ?? undefined,
     updateAvailable: res.update_available,
-    behind: behind > 0 ? behind : 0,
+    behind: behind > 0 || behind === UPDATE_DIVERGED ? behind : 0,
     currentVersion: res.current_version,
     targetSha: res.update_available ? `backend:${res.current_version}` : undefined,
     commits: res.commits,

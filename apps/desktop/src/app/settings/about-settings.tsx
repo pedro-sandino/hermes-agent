@@ -7,6 +7,7 @@ import { Codicon } from '@/components/ui/codicon'
 import { type Translations, useI18n } from '@/i18n'
 import { AlertTriangle, CheckCircle2, ExternalLink, Loader2, RefreshCw } from '@/lib/icons'
 import { cn } from '@/lib/utils'
+import { UPDATE_DIVERGED } from '@/lib/version-status'
 import {
   $desktopVersion,
   $updateApply,
@@ -66,7 +67,8 @@ export function AboutSettings() {
   const behind = status?.behind ?? 0
   // behind is null when the exact count is unknowable (shallow clone): the
   // backend flags that case via updateAvailable instead of a number.
-  const updateAvailable = behind > 0 || Boolean(status?.updateAvailable)
+  // UPDATE_DIVERGED — not a fast-forward count.
+  const updateAvailable = behind > 0 || behind === UPDATE_DIVERGED || Boolean(status?.updateAvailable)
   const supported = status?.supported !== false
   const applying = apply.applying || apply.stage === 'restart'
 

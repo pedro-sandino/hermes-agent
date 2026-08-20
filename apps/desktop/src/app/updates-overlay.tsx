@@ -20,6 +20,7 @@ import { buildCommitChangelog, type CommitGroup } from '@/lib/commit-changelog'
 import { AlertCircle, Check, Copy, Terminal } from '@/lib/icons'
 import { resolveUpdateCopy, type UpdateTarget } from '@/lib/update-copy'
 import { cn } from '@/lib/utils'
+import { UPDATE_DIVERGED } from '@/lib/version-status'
 import {
   $backendUpdateApply,
   $backendUpdateChecking,
@@ -67,7 +68,8 @@ export function UpdatesOverlay() {
   }, [check, checking, open, status])
 
   const behind = status?.behind ?? 0
-  const updateAvailable = status?.updateAvailable || behind > 0
+  // UPDATE_DIVERGED sentinel: still an update signal, not a tip count.
+  const updateAvailable = status?.updateAvailable || behind > 0 || behind === UPDATE_DIVERGED
 
   const phase: 'idle' | 'applying' | 'manual' | 'guiSkew' | 'error' =
     apply.stage === 'manual'
