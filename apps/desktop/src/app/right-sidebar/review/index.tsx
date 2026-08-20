@@ -1,4 +1,5 @@
 import { useStore } from '@nanostores/react'
+import { useEffect, useState } from 'react'
 
 import { FileDiffPanel } from '@/components/chat/diff-lines'
 import { DiffSkeleton, TreeSkeleton } from '@/components/chat/skeletons'
@@ -6,9 +7,12 @@ import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { DiffCount } from '@/components/ui/diff-count'
+import { SegmentedControl } from '@/components/ui/segmented-control'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Tip } from '@/components/ui/tooltip'
 import { useDelayedTrue } from '@/hooks/use-delayed-true'
 import { useI18n } from '@/i18n'
+import { desktopGit } from '@/lib/desktop-git'
 import { displayPath } from '@/lib/display-path'
 import { cn } from '@/lib/utils'
 import { $panesFlipped } from '@/store/layout'
@@ -17,26 +21,36 @@ import {
   $reviewDiff,
   $reviewDiffLoading,
   $reviewFiles,
+  $reviewHistoryLoading,
   $reviewIsRepo,
   $reviewLoading,
   $reviewRevertTarget,
+  $reviewScopeCwd,
   $reviewSelectedPath,
   $reviewTreeMode,
+  $reviewView,
   cancelRevert,
   clearReviewSelection,
   closeReview,
   confirmRevert,
+  openReview,
   refreshReview,
+  refreshReviewHistory,
   requestRevert,
+  setReviewView,
   stageReviewFile,
   toggleReviewTreeMode,
   unstageReviewFile
 } from '@/store/review'
+import { $scmBranchesLoading, $scmStashesLoading, $scmTagsLoading, refreshScmRefs } from '@/store/scm-refs'
+import { $currentCwd } from '@/store/session'
 
 import { SidebarPanelLabel } from '../../shell/sidebar-label'
 import { PaneEmptyState, RightSidebarSectionHeader } from '../index'
 
 import { ReviewFileTree } from './file-tree'
+import { ReviewHistory } from './history'
+import { ReviewScmRail } from './scm-rail'
 import { ReviewShipBar } from './ship-bar'
 
 // Compact header/diff action buttons — micro hit targets packed tight, matching
@@ -49,12 +63,46 @@ export function ReviewPane() {
   const panesFlipped = useStore($panesFlipped)
   const files = useStore($reviewFiles)
   const loading = useStore($reviewLoading)
+  const historyLoading = useStore($reviewHistoryLoading)
   const isRepo = useStore($reviewIsRepo)
   const selectedPath = useStore($reviewSelectedPath)
   const diff = useStore($reviewDiff)
   const diffLoading = useStore($reviewDiffLoading)
   const revertTarget = useStore($reviewRevertTarget)
   const treeMode = useStore($reviewTreeMode)
+  const view = useStore($reviewView)
+  const branchesLoading = useStore($scmBranchesLoading)
+  const tagsLoading = useStore($scmTagsLoading)
+  const stashesLoading = useStore($scmStashesLoading)
+  const scmLoading = branchesLoading || tagsLoading || stashesLoading
+  const currentCwd = useStore($currentCwd)
+  const scopeCwd = useStore($reviewScopeCwd)
+
+  // Worktree switcher
+  const [worktrees, setWorktrees] = useState<Array<{ path: string; branch: string }>>([])
+  const [worktreesLoading, setWorktreesLoading] = useState(false)
+
+  useEffect(() => {
+    const cwd = scopeCwd?.trim() || currentCwd?.trim()
+
+    if (!cwd || !desktopGit()?.worktreeList) {
+      setWorktrees([])
+
+      return
+    }
+
+    setWorktreesLoading(true)
+    desktopGit()!
+      .worktreeList(cwd)
+      .then(wts => {
+        setWorktrees(wts.map(wt => ({ path: wt.path, branch: wt.branch ?? '' })))
+        setWorktreesLoading(false)
+      })
+      .catch(() => {
+        setWorktrees([])
+        setWorktreesLoading(false)
+      })
+  }, [scopeCwd, currentCwd])
 
   const selectedFile = files.find(file => file.path === selectedPath)
   const hasFiles = files.length > 0
@@ -64,6 +112,24 @@ export function ReviewPane() {
   // instead of flashing a jarring loading state.
   const showTreeSkeleton = useDelayedTrue(loading && !hasFiles)
   const showDiffSkeleton = useDelayedTrue(diffLoading)
+
+  // Repo switcher options
+  const repoOptions = worktrees.map(wt => ({
+    value: wt.path,
+    label: `${wt.branch} (${wt.path
+      .split(/[\\/]+/)
+      .filter(Boolean)
+      .pop()})`
+  }))
+
+  const isScoped = Boolean(scopeCwd)
+
+  const currentRepoLabel = isScoped
+    ? repoOptions.find(o => o.value === scopeCwd)?.label || scopeCwd
+    : currentCwd
+        ?.split(/[\\/]+/)
+        .filter(Boolean)
+        .pop() || 'Session'
 
   return (
     <aside
@@ -75,67 +141,143 @@ export function ReviewPane() {
           : 'border-l shadow-[inset_0.0625rem_0_0_color-mix(in_srgb,white_18%,transparent)]'
       )}
     >
-      {(loading || isRepo) && (
+      {(loading || historyLoading || isRepo || view === 'scm') && (
         <RightSidebarSectionHeader data-suppress-pane-reveal-side="">
           <div className="flex min-w-0 flex-1">
             {/* Pure self-naming label — redundant under a zone tab that already
                 says "review", so the zone header hides it (styles.css). */}
             <SidebarPanelLabel data-pane-self-label="">{c.review}</SidebarPanelLabel>
           </div>
-          <Tip label={treeMode === 'tree' ? c.viewAsList : c.viewAsTree}>
-            <Button
-              aria-label={treeMode === 'tree' ? c.viewAsList : c.viewAsTree}
-              className={ACTION_BTN}
-              disabled={!hasFiles}
-              onClick={toggleReviewTreeMode}
-              size="icon-xs"
-              variant="ghost"
-            >
-              <Codicon name={treeMode === 'tree' ? 'list-flat' : 'list-tree'} size="0.8125rem" />
-            </Button>
-          </Tip>
-          <Tip label={c.stageAll}>
-            <Button
-              aria-label={c.stageAll}
-              className={ACTION_BTN}
-              disabled={!hasFiles}
-              onClick={() => void stageReviewFile(null).catch(err => notifyError(err, c.stageAll))}
-              size="icon-xs"
-              variant="ghost"
-            >
-              <Codicon name="add" size="0.8125rem" />
-            </Button>
-          </Tip>
-          <Tip label={c.revertAll}>
-            <Button
-              aria-label={c.revertAll}
-              className={ACTION_BTN}
-              disabled={!hasFiles}
-              onClick={() => requestRevert(null)}
-              size="icon-xs"
-              variant="ghost"
-            >
-              <Codicon name="discard" size="0.8125rem" />
-            </Button>
-          </Tip>
-          <Tip label={t.rightSidebar.refreshTree}>
-            <Button
-              aria-label={t.rightSidebar.refreshTree}
-              className={ACTION_BTN}
-              onClick={() => void refreshReview()}
-              size="icon-xs"
-              variant="ghost"
-            >
-              <Codicon name="refresh" size="0.8125rem" spinning={loading} />
-            </Button>
-          </Tip>
+          <SegmentedControl
+            className="mr-1"
+            onChange={setReviewView}
+            options={[
+              { id: 'changes', label: c.changes },
+              { id: 'history', label: c.history },
+              { id: 'scm', label: c.scm }
+            ]}
+            value={view}
+          />
+          <div className="ml-2 mr-1 flex min-w-0 flex-1">
+            <Tip label="Switch repository / worktree">
+              <Select
+                onValueChange={path => (path ? openReview(path) : openReview(null))}
+                value={isScoped ? scopeCwd || '' : currentCwd || ''}
+              >
+                <SelectTrigger className="w-full min-w-[160px] max-w-[280px]">
+                  <SelectValue placeholder={currentRepoLabel} />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="">
+                    <span className="flex items-center gap-2">
+                      <Codicon className="text-(--ui-text-tertiary)" name="sync" size="0.8rem" />
+                      Session:{' '}
+                      {currentCwd
+                        ?.split(/[\\/]+/)
+                        .filter(Boolean)
+                        .pop() || 'default'}
+                    </span>
+                  </SelectItem>
+                  {repoOptions.map(option => (
+                    <SelectItem key={option.value} value={option.value}>
+                      <span className="flex items-center gap-2">
+                        <Codicon className="text-(--ui-text-tertiary)" name="branch" size="0.8rem" />
+                        {option.label}
+                      </span>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </Tip>
+          </div>
+          {view === 'changes' && (
+            <>
+              <Tip label={treeMode === 'tree' ? c.viewAsList : c.viewAsTree}>
+                <Button
+                  aria-label={treeMode === 'tree' ? c.viewAsList : c.viewAsTree}
+                  className={ACTION_BTN}
+                  disabled={!hasFiles}
+                  onClick={toggleReviewTreeMode}
+                  size="icon-xs"
+                  variant="ghost"
+                >
+                  <Codicon name={treeMode === 'tree' ? 'list-flat' : 'list-tree'} size="0.8125rem" />
+                </Button>
+              </Tip>
+              <Tip label={c.stageAll}>
+                <Button
+                  aria-label={c.stageAll}
+                  className={ACTION_BTN}
+                  disabled={!hasFiles}
+                  onClick={() => void stageReviewFile(null).catch(err => notifyError(err, c.stageAll))}
+                  size="icon-xs"
+                  variant="ghost"
+                >
+                  <Codicon name="add" size="0.8125rem" />
+                </Button>
+              </Tip>
+              <Tip label={c.revertAll}>
+                <Button
+                  aria-label={c.revertAll}
+                  className={ACTION_BTN}
+                  disabled={!hasFiles}
+                  onClick={() => requestRevert(null)}
+                  size="icon-xs"
+                  variant="ghost"
+                >
+                  <Codicon name="discard" size="0.8125rem" />
+                </Button>
+              </Tip>
+              <Tip label={t.rightSidebar.refreshTree}>
+                <Button
+                  aria-label={t.rightSidebar.refreshTree}
+                  className={ACTION_BTN}
+                  onClick={() => void refreshReview()}
+                  size="icon-xs"
+                  variant="ghost"
+                >
+                  <Codicon name="refresh" size="0.8125rem" spinning={loading} />
+                </Button>
+              </Tip>
+            </>
+          )}
+          {view === 'history' && (
+            <Tip label={t.rightSidebar.refreshTree}>
+              <Button
+                aria-label={t.rightSidebar.refreshTree}
+                className={ACTION_BTN}
+                onClick={() => void refreshReviewHistory()}
+                size="icon-xs"
+                variant="ghost"
+              >
+                <Codicon name="refresh" size="0.8125rem" spinning={historyLoading} />
+              </Button>
+            </Tip>
+          )}
+          {view === 'scm' && (
+            <Tip label={t.rightSidebar.refreshTree}>
+              <Button
+                aria-label={t.rightSidebar.refreshTree}
+                className={ACTION_BTN}
+                onClick={() => void refreshScmRefs()}
+                size="icon-xs"
+                variant="ghost"
+              >
+                <Codicon name="refresh" size="0.8125rem" spinning={scmLoading} />
+              </Button>
+            </Tip>
+          )}
           <Button aria-label={c.close} className={ACTION_BTN} onClick={closeReview} size="icon-xs" variant="ghost">
             <Codicon name="close" size="0.8125rem" />
           </Button>
         </RightSidebarSectionHeader>
       )}
 
-      {loading || isRepo ? (
+      {view === 'history' ? (
+        <ReviewHistory />
+      ) : view === 'scm' ? (
+        <ReviewScmRail />
+      ) : loading || isRepo ? (
         hasFiles ? (
           <ReviewFileTree />
         ) : showTreeSkeleton ? (
@@ -151,7 +293,7 @@ export function ReviewPane() {
       )}
 
       {/* Selected file's diff — reuses the shiki-highlighted FileDiffPanel. */}
-      {selectedFile && (
+      {view === 'changes' && selectedFile && (
         <div className="flex max-h-[55%] shrink-0 flex-col border-t border-(--ui-stroke-secondary)">
           <div className="flex items-center gap-1 px-2.5 py-1.5" data-suppress-pane-reveal-side="">
             <span
@@ -200,7 +342,7 @@ export function ReviewPane() {
         </div>
       )}
 
-      <ReviewShipBar />
+      {view === 'changes' && <ReviewShipBar />}
 
       <ConfirmDialog
         confirmLabel={revertingAll ? c.revertAll : c.revert}

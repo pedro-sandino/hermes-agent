@@ -260,6 +260,7 @@ export interface Translations {
     openStarmap: string
     enterHud: string
     exitHud: string
+    openGit: string
     layoutEditor: string
     layoutEditorTitle: (modifier: string) => string
   }
@@ -2054,6 +2055,10 @@ export interface Translations {
       noChanges: string
       notRepo: string
       noDiff: string
+      changes: string
+      history: string
+      commitHistory: string
+      noHistory: string
       scopeUncommitted: string
       scopeBranch: string
       scopeLastTurn: string
@@ -2073,6 +2078,36 @@ export interface Translations {
       switchTo: (branch: string) => string
       switchFailed: (branch: string) => string
       worktrees: string
+      scm: string
+      branches: string
+      local: string
+      tags: string
+      stashes: string
+      noBranches: string
+      noTags: string
+      noStashes: string
+      checkedOut: string
+      fetch: string
+      pull: string
+      createBranch: string
+      createBranchDesc: string
+      renameBranch: string
+      renameBranchDesc: (name: string) => string
+      deleteBranch: string
+      deleteBranchConfirm: (name: string) => string
+      createTag: string
+      createTagDesc: string
+      deleteTag: string
+      deleteTagConfirm: (name: string) => string
+      stashChanges: string
+      stashChangesDesc: string
+      stashMessage: string
+      stashMessagePlaceholder: string
+      applyStash: string
+      dropStash: string
+      dropStashConfirm: (id: string) => string
+      branchName: string
+      tagName: string
     }
   }
 
