@@ -4127,11 +4127,15 @@ def _env_line_defines_key(line: str, key: str) -> bool:
     return stripped.startswith(f"{key}=")
 
 
-def save_env_value(key: str, value: str):
-    """Save or update a value in ~/.hermes/.env."""
+def save_env_value(key: str, value: str, *, update_environ: bool = True) -> bool:
+    """Save or update a value in ~/.hermes/.env.
+
+    ``update_environ=False`` is for profile-scoped credential writes that
+    must not expose their value through the process-global environment.
+    """
     if is_managed():
         managed_error(f"set {key}")
-        return
+        return False
     # Managed scope guard: a managed env key can't be set by the user — the
     # managed .env wins at load anyway. Distinct from is_managed() above.
     from hermes_cli import managed_scope
@@ -4144,7 +4148,7 @@ def save_env_value(key: str, value: str):
             f"and cannot be changed.",
             file=sys.stderr,
         )
-        return
+        return False
     if not _ENV_VAR_NAME_RE.match(key):
         raise ValueError(f"Invalid environment variable name: {key!r}")
     _reject_denylisted_env_var(key)
@@ -4217,8 +4221,10 @@ def save_env_value(key: str, value: str):
             pass
         raise
 
-    os.environ[key] = value
+    if update_environ:
+        os.environ[key] = value
     invalidate_env_cache()
+    return True
 
 
 def custom_endpoint_key_env(identity: str) -> str:
