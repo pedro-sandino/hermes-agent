@@ -588,6 +588,30 @@ interface WorkspaceMovePayload {
 // (so the tree's grouping follows) and re-anchors any live agent bound to the
 // row; here we mirror the move into the `$sessions` cache so both the flat list
 // and the grouped tree reflect it before the next authoritative refresh.
+// Re-home a stored session to the Home bucket (no project) by pointing its
+// workspace at the user home dir — a path outside every project folder, so
+// the tree's grouping drops it into Home. Mirrors moveSessionToProject but
+// uses "~" as the cwd (the backend expands it to the real home dir).
+export async function moveSessionToHome(
+  sessionId: string,
+  profile?: null | string
+): Promise<void> {
+  const res = await gatewayRequest<WorkspaceMovePayload>('session.workspace.move', {
+    cwd: '~',
+    session_key: sessionId,
+    ...(profile ? { profile } : {})
+  })
+
+  const moved = res.cwd || '~'
+  setSessions(prev =>
+    prev.map(s =>
+      sessionMatchesStoredId(s, sessionId)
+        ? { ...s, cwd: moved, git_branch: res.branch ?? null, git_repo_root: res.git_repo_root ?? null }
+        : s
+    )
+  )
+  void refreshProjectTree()
+}
 export async function moveSessionToProject(
   sessionId: string,
   projectId: string,
