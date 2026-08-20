@@ -189,7 +189,16 @@ async def test_runner_goal_hook_enqueues_into_the_key_the_adapter_drains(hermes_
             source=src,
             final_response="partial progress",
         )
-        await asyncio.sleep(0.05)
+        # Poll for the enqueue instead of sleeping a fixed 50ms, the same way
+        # the sibling test above waits for its sends. The continuation is
+        # placed by a task the hook spawns, so a single short sleep is a bet
+        # on scheduler latency: a loaded CI runner loses that bet and the
+        # assertion below reports `pending keys=[]`, which reads as "enqueued
+        # under the wrong key" when nothing has been enqueued at all yet.
+        for _ in range(40):
+            if adapter_key in adapter._pending_messages:
+                break
+            await asyncio.sleep(0.05)
 
     assert adapter_key in adapter._pending_messages, (
         "continuation enqueued under a different key than the adapter "
