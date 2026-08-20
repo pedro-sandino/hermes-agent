@@ -130,7 +130,9 @@ test('update teardown submits the retained primary stop before stopping the pool
   const primaryChild = live(2002, signal => calls.push(`primary:${signal}`))
 
   const result = await stopBackendTreesForUpdate(primaryChild, {
-    stopAllPoolBackends: () => calls.push('pool-stopped')
+    stopAllPoolBackends: () => {
+      calls.push('pool-stopped')
+    }
   })
 
   assert.equal(result.kind, STOP_REQUESTED)

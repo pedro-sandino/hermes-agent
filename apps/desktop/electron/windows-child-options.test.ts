@@ -102,7 +102,9 @@ test('update teardown preserves typed submission and has no bare-PID tree-kill p
   const primary = makeChild({ pid: 101 })
 
   const result = await stopBackendTreesForUpdate(primary.child, {
-    stopAllPoolBackends: () => events.push('pool-stop')
+    stopAllPoolBackends: () => {
+      events.push('pool-stop')
+    }
   })
 
   assert.equal(result.kind, STOP_REQUESTED)
