@@ -17,6 +17,8 @@ import sys
 import time
 from typing import Any
 
+from tools.environments.local import build_subprocess_env
+
 _PROTOCOL = "desktop-posix-transfer-v1"
 _EXEC_ACK_SECONDS = 3.0
 _GRACE_SECONDS = 5.0
@@ -215,7 +217,10 @@ def _run_target(spec: dict[str, Any], status_read: int, status_write: int, handl
         if _SET_PGID is None:
             raise TransferOwnerError("receiving owner requires process-group creation")
         _SET_PGID(0, 0)
-        target_env = os.environ.copy()
+        target_env = build_subprocess_env(
+            scrub_secrets=False,
+            inherit_profile_home=False,
+        )
         target_env[_DESCENDANT_GUARD_ENV] = _AUTHORITY_MODE
         target_env[_LIFETIME_ENV] = "contained"
         os.execvpe(spec["executable"], list(spec["argv"]), target_env)
