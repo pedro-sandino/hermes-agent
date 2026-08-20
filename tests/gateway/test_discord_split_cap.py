@@ -9,6 +9,7 @@ with a short notice.
 
 from __future__ import annotations
 
+import re
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -39,15 +40,24 @@ def _ensure_discord_mock():
 
 _ensure_discord_mock()
 
-from plugins.platforms.discord.adapter import DiscordAdapter  # noqa: E402
+from plugins.platforms.discord.adapter import (  # noqa: E402
+    DiscordAdapter,
+    _apply_yaml_config,
+)
 
 
 MAX = DiscordAdapter.MAX_MESSAGE_LENGTH
 CAP = DiscordAdapter.MAX_SPLIT_MESSAGES
 
 
-def _make_adapter():
-    return DiscordAdapter(PlatformConfig(enabled=True, token="***"))
+def _make_adapter(*, chunk_indicators=False):
+    return DiscordAdapter(
+        PlatformConfig(
+            enabled=True,
+            token="***",
+            extra={"chunk_indicators": chunk_indicators},
+        )
+    )
 
 
 def _huge_content(chars: int = 60_000) -> str:
@@ -56,6 +66,46 @@ def _huge_content(chars: int = 60_000) -> str:
 
 
 class TestCapSplitChunks:
+    def test_default_config_preserves_chunk_indicators(self):
+        from hermes_cli.config import DEFAULT_CONFIG
+
+        assert DEFAULT_CONFIG["discord"]["chunk_indicators"] is True
+
+    def test_yaml_config_seeds_chunk_indicator_setting(self):
+        seeded = _apply_yaml_config({}, {"chunk_indicators": False})
+
+        assert seeded == {"chunk_indicators": False}
+
+    def test_long_discord_messages_never_include_chunk_indicators(self):
+        adapter = _make_adapter()
+
+        chunks = adapter.split_message("word " * 1000, MAX)
+
+        assert len(chunks) > 1
+        assert all(re.search(r"\(\d+/\d+\)\s*$", chunk) is None for chunk in chunks)
+
+    def test_chunk_indicators_can_be_enabled_explicitly(self):
+        adapter = _make_adapter(chunk_indicators=True)
+
+        chunks = adapter.split_message("word " * 1000, MAX)
+
+        assert len(chunks) > 1
+        assert all(re.search(r"\(\d+/\d+\)\s*$", chunk) is not None for chunk in chunks)
+
+    def test_missing_chunk_indicator_config_preserves_existing_behavior(self):
+        adapter = DiscordAdapter(PlatformConfig(enabled=True, token="***"))
+
+        chunks = adapter.split_message("word " * 1000, MAX)
+
+        assert len(chunks) > 1
+        assert all(re.search(r"\(\d+/\d+\)\s*$", chunk) is not None for chunk in chunks)
+
+    def test_static_splitter_call_remains_compatible(self):
+        chunks = DiscordAdapter.truncate_message("word " * 1000, MAX)
+
+        assert len(chunks) > 1
+        assert all(re.search(r"\(\d+/\d+\)\s*$", chunk) is not None for chunk in chunks)
+
     def test_below_cap_unchanged(self):
         adapter = _make_adapter()
         chunks = ["a", "b", "c"]
