@@ -4423,6 +4423,8 @@ def _service_unit_supports_graceful_sigusr1_restart(svc_name: str) -> bool:
 
 def _warn_incomplete_gateway_fleet_restart(failed_units: list) -> None:
     """Print an explicit incomplete-update warning for unrestarted units."""
+    from hermes_cli.gateway import is_macos
+
     if not failed_units:
         return
     # Preserve discovery order while de-duplicating.
@@ -4437,6 +4439,18 @@ def _warn_incomplete_gateway_fleet_restart(failed_units: list) -> None:
     print("⚠ Update incomplete — some units were not restarted:")
     for name in ordered:
         print(f"    - {name}")
+    if is_macos():
+        # A launchd label reaches this list when launchd was not supervising a
+        # live process after the restart (#88848), so the unit is not merely
+        # stale — it is very likely deregistered, and `launchctl kickstart`
+        # cannot revive a job launchd no longer knows about.
+        print("  Listed services may be deregistered from launchd, or still")
+        print("  running pre-update code (mixed sys.modules). Recover with:")
+        print("    hermes gateway status")
+        print("    launchctl list | grep <label>")
+        print("    launchctl bootstrap gui/$(id -u) "
+              "~/Library/LaunchAgents/<label>.plist")
+        return
     print("  Skipped units may still be running pre-update code (mixed")
     print("  sys.modules). Restart them manually, then verify:")
     print("    hermes gateway status")
@@ -6868,27 +6882,9 @@ def _cmd_update_impl(args, gateway_mode: bool):
             # --- Launchd services (macOS) ---
             if is_macos():
                 try:
-                    from hermes_cli.gateway import (
-                        launchd_restart,
-                        get_launchd_label,
-                        get_launchd_plist_path,
-                    )
-
-                    plist_path = get_launchd_plist_path()
-                    if plist_path.exists():
-                        check = subprocess.run(
-                            ["launchctl", "list", get_launchd_label()],
-                            capture_output=True,
-                            text=True, encoding="utf-8", errors="replace",
-                            timeout=5,
-                        )
-                        if check.returncode == 0:
-                            try:
-                                launchd_restart()
-                                restarted_services.append(get_launchd_label())
-                            except subprocess.CalledProcessError as e:
-                                stderr = (getattr(e, "stderr", "") or "").strip()
-                                print(f"  ⚠ Gateway restart failed: {stderr}")
+                    _relaunched, _unverified = _restart_launchd_gateway_for_update()
+                    restarted_services.extend(_relaunched)
+                    failed_or_stale_units.extend(_unverified)
                 except (FileNotFoundError, subprocess.TimeoutExpired, ImportError):
                     pass
 
@@ -7283,3 +7279,98 @@ def _service_restart_sec(
                     pass
                 break
     return total if matched else default
+
+
+def _decode_launchctl_stderr(raw) -> str:
+    """Normalise a CalledProcessError's stderr, which may be bytes or str.
+
+    ``launchd_restart`` raises with a ``str`` stderr in some branches and
+    ``bytes`` in others, and open PRs on that function add more of both. A
+    bare ``.strip()`` on bytes yields a ``b'...'`` repr in the operator's
+    terminal, which is exactly where this message needs to be readable.
+    """
+    if raw is None:
+        return ""
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", errors="replace")
+    return str(raw).strip()
+
+
+def _restart_launchd_gateway_for_update(
+    *, verify_timeout: float | None = None
+) -> tuple[list, list]:
+    """Restart the launchd gateway and confirm launchd is supervising it.
+
+    Returns ``(restarted, unverified)`` — at most one label in one of them.
+    ``restarted`` feeds the "✓ Restarted <label>" summary; ``unverified`` feeds
+    ``failed_or_stale_units``, which is what marks the update incomplete and
+    makes ``hermes update`` exit non-zero.
+
+    Issue #88848: this branch used to treat "``launchd_restart()`` returned
+    without raising" as success and append the label unconditionally.  The
+    restart is asynchronous — the ``_request_gateway_self_restart`` branch
+    returns the moment the running gateway is *asked* to restart, and a plist
+    reload is handed to a detached helper — so a helper that died before its
+    first bootstrap left the job deregistered while the update printed
+    ``✓ Update complete!`` and exited 0.  The gateway stayed unregistered for
+    36 minutes with no warning and nothing in the reload log.
+
+    The systemd branch above already refuses to draw that inference: it polls
+    ``_wait_for_service_active`` before recording the unit and routes a unit
+    that never came back into ``failed_or_stale_units``.  This is the same
+    contract for launchd, using the live-pid predicate #80491 established
+    inside the reload helper.
+
+    Deliberately *not* retried automatically, unlike the systemd branch.  A
+    ``launchctl bootstrap`` issued shortly after a ``bootout`` can report rc=0
+    without registering the service (measured on macOS 26.6.1 in #88848), so
+    an automatic re-bootstrap racing an in-flight helper is a maintainer call
+    rather than something to slip in with the verification.
+    """
+    from hermes_cli.gateway import (
+        launchd_restart,
+        get_launchd_label,
+        get_launchd_plist_path,
+        wait_for_launchd_gateway_supervision,
+        LAUNCHD_SUPERVISION_VERIFY_TIMEOUT,
+    )
+
+    plist_path = get_launchd_plist_path()
+    if not plist_path.exists():
+        return [], []
+
+    check = subprocess.run(
+        ["launchctl", "list", get_launchd_label()],
+        capture_output=True,
+        text=True, encoding="utf-8", errors="replace",
+        timeout=5,
+    )
+    if check.returncode != 0:
+        return [], []
+
+    label = get_launchd_label()
+    try:
+        launchd_restart()
+    except subprocess.CalledProcessError as e:
+        # A raised restart is a failed restart: every path in launchd_restart
+        # that can still leave a working gateway (the detached fallback)
+        # returns rather than raising, so reaching here means neither
+        # kickstart nor bootstrap brought the service back.  Route it into
+        # failed_or_stale_units for the same reason the verification failure
+        # goes there — this used to print a warning and let the update exit 0.
+        stderr = (
+            _decode_launchctl_stderr(getattr(e, "stderr", "")) or "no stderr"
+        )
+        print(f"  ⚠ Gateway restart failed: {stderr}")
+        return [], [label]
+
+    if verify_timeout is None:
+        verify_timeout = LAUNCHD_SUPERVISION_VERIFY_TIMEOUT
+    if wait_for_launchd_gateway_supervision(timeout=verify_timeout, label=label):
+        return [label], []
+
+    print(
+        f"  ✗ {label} is not being supervised by launchd "
+        f"{verify_timeout:.0f}s after the restart was requested."
+    )
+    return [], [label]
