@@ -507,6 +507,13 @@ DEFAULT_CONFIG = {
         # free-tier ring — the next call attempts the chosen backend again
         # (no sticky failover). Off when keyless_fallback is false.
         "keyless_rescue": True,
+        # One-shot keyed backstop (mirror of keyless_rescue): when a call
+        # rode the keyless ring and EVERY vendor came back throttled, retry
+        # that one call on the vendor's keyed path if an API key is present.
+        # The next call starts on the free ring again (no sticky failover).
+        # Never fires for a vendor pinned "free" — an explicit free pin is a
+        # spending decision. Off when keyless_fallback is false.
+        "keyed_backstop": True,
         # Per-provider tier selection for ring vendors with both a keyless
         # free endpoint and a keyed paid path (exa, parallel, tavily,
         # firecrawl, keenable). Set by the `hermes tools` picker's
