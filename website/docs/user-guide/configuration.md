@@ -2283,6 +2283,14 @@ web:
   # call attempts the chosen backend again (never sticky).
   keyless_rescue: true
 
+  # One-shot keyed backstop (default: true) — the mirror of keyless_rescue.
+  # When a call rode the keyless ring and EVERY vendor came back throttled,
+  # that single call retries on the vendor's keyed path if an API key is
+  # present; the next call starts on the free ring again (never sticky).
+  # Set false to keep a pinned-free vendor strictly free even when the
+  # whole ring is dry.
+  keyed_backstop: true
+
   # Pin Exa/Parallel to a tier (set by the hermes tools Free/Paid rows).
   # free = always the anonymous endpoint; paid = always the keyed SDK path;
   # unset = auto (key present -> paid, otherwise free).
