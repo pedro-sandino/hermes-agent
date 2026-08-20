@@ -14,7 +14,15 @@
  *   - `window` (⇧⌘-click) — pop into its own window; falls back to `tab` when
  *     the bridge has no session-window support.
  */
-import { $activeSessionId, $selectedStoredSessionId, markSessionRead } from '@/store/session'
+import {
+  $activeSessionId,
+  $sessions,
+  $selectedStoredSessionId,
+  markSessionRead,
+  sessionMatchesStoredId,
+  setCurrentCwdTransient,
+  setWorkspaceCwdOwner
+} from '@/store/session'
 import {
   focusedSessionNeedsRoute,
   focusOpenSession,
@@ -83,6 +91,19 @@ export function openSession(
   // already on screen (open tile, or the main session) would otherwise return
   // at focusOpenSession and never clear its unread dot.
   markSessionRead(storedSessionId)
+
+  // Every open must rebind the Files pane to the conversation's own workspace,
+  // including the fast paths below (focusOpenSession) that jump to a session
+  // already on screen. Those only front the tab and never publish, so switching
+  // back to an open session kept the previous session's folder in the right
+  // rail (#76696). Skip window intent (handled above): a pop-out must not yank
+  // the main window's rail.
+  const openedStored = $sessions.get().find(s => sessionMatchesStoredId(s, storedSessionId))
+  const openedCwd = openedStored?.cwd?.trim()
+  if (openedCwd) {
+    setCurrentCwdTransient(openedCwd)
+    setWorkspaceCwdOwner(storedSessionId)
+  }
 
   let resolved: OpenSessionIntent = intent
 
