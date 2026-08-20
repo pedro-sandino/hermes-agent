@@ -14,7 +14,7 @@ import vm from 'node:vm'
 const source = readFileSync(new URL('../plugin.js', import.meta.url), 'utf8')
 
 function loadOpenPath({ openSession, request }) {
-  const start = source.indexOf('const canonicalCreations = new Map()')
+  const start = source.indexOf('function botRosterKey(bot)')
   const end = source.indexOf('function displayName(', start)
   const saved = []
   const requests = []
@@ -69,7 +69,9 @@ test('regression: a live pinned canonical chat is opened as-is, never replaced',
 
 test('regression: only an actually-missing pin triggers recovery', async () => {
   const runtime = loadOpenPath({
-    openSession: async () => undefined,
+    openSession: async id => {
+      if (id === 'dead-pin') throw new Error('session vanished')
+    },
     request: async method => {
       if (method === 'profiles.list') {
         return { profiles: [{ name: 'ops', preferred_session: null }] }
