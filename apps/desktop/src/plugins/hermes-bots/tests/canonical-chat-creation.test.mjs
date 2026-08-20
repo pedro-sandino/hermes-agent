@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import vm from 'node:vm'
 
+import { t } from './_i18n.mjs'
+
 const source = readFileSync(new URL('../plugin.js', import.meta.url), 'utf8')
 
 function loadCanonicalCreation({ openSession, request }) {
@@ -10,6 +12,7 @@ function loadCanonicalCreation({ openSession, request }) {
   const end = source.indexOf('function displayName(', start)
   const saved = []
   const context = {
+    t,
     host: { openSession, request },
     saveBotMeta: (name, patch) => saved.push({ name, patch }),
     $hideBotChats: { get: () => false },
